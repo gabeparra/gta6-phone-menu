@@ -1,0 +1,132 @@
+#ifndef PS5_INJECTOR_H
+#define PS5_INJECTOR_H
+
+#include "addons.h"
+#include "cave_ipc.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+typedef struct {
+    pid_t pid;
+    uint64_t eboot_base;
+    uint64_t cave_addr;
+    uint64_t shared_addr;
+    uint64_t ui_block_addr;
+    uint64_t orig_pad_read_state;
+    uint64_t orig_on_acquire;
+    uint64_t cr3;
+    uint64_t dmap;
+    bool is_mmap_cave;
+    bool attached;
+    char last_error[160];
+} Ps5GameSession;
+
+// Reversible in-RAM 61-vanilla-cheat unlock cache (opt-in from Settings menu).
+typedef struct {
+    bool located;
+    bool active;
+    uint64_t ids_va;
+    uint64_t states_va;
+    uint32_t table_count;
+    uint32_t entry_count;     // number of matched cheat indices (<= 62)
+    uint32_t first_hash;      // sanity check on re-apply
+    uint32_t indices[64];
+    uint8_t orig_states[64];
+} CheatUnlockCache;
+
+// Pure helper: finds an aligned run of zero bytes of length >= need_bytes
+// with margin_bytes of leading/trailing zeroes inside buf[0..buf_len).
+size_t ps5_find_zero_gap(const uint8_t *buf, size_t buf_len,
+                         size_t need_bytes, size_t align, size_t margin_bytes);
+
+// Pure helper: strictly validates a candidate (ids[], states[]) pair against the
+// 61 vanilla cheat unlock hashes + STORY sentinel before any RAM write occurs.
+bool ps5_validate_unlock_states(const uint32_t *ids,
+                                const uint8_t *states,
+                                size_t count,
+                                const uint32_t *targets,
+                                size_t target_count,
+                                uint32_t story_hash,
+                                uint32_t *out_indices,
+                                uint32_t *out_entry_count);
+
+#ifdef __PROSPERO__
+void ps5_injector_set_log(void (*log_fn)(const char *fmt, ...));
+void ps5_injector_terminate_previous(const char *comm_name);
+bool ps5_injector_find_and_attach(Ps5GameSession *sess);
+void ps5_injector_detach(Ps5GameSession *sess);
+bool ps5_injector_process_alive(const Ps5GameSession *sess);
+
+bool ps5_injector_read_shared(const Ps5GameSession *sess, PhoneShared *out);
+bool ps5_injector_read_game_state(const Ps5GameSession *sess, uint32_t *out_flags);
+size_t ps5_injector_dump_ui_movies(const Ps5GameSession *sess, char *out, size_t cap);
+
+// Scaleform phone UI helpers
+bool ps5_injector_find_phone_movie(const Ps5GameSession *sess, uint64_t *out_obj, uint64_t *out_movie);
+bool ps5_injector_init_ui_block(Ps5GameSession *sess, uint64_t ui_block_addr);
+bool ps5_injector_read_ui_telemetry(const Ps5GameSession *sess, CaveUiBlock *out);
+bool ps5_injector_read_phone_home_state(const Ps5GameSession *sess,
+                                        int32_t *out_child_count,
+                                        int *out_selected_app,
+                                        int *out_home_child_idx,
+                                        int hijack_app_idx,
+                                        float out_hijack_box[4]);
+bool ps5_injector_set_native_label_visible(const Ps5GameSession *sess, bool visible);
+bool ps5_injector_write_phone_ui(const Ps5GameSession *sess,
+                                 uint64_t target_obj,
+                                 uint32_t phone_gen,
+                                 int home_child_idx,
+                                 bool hide_native_label,
+                                 const CaveUiEllipse *circles,
+                                 uint32_t circle_count,
+                                 const CaveUiPoly *polys,
+                                 uint32_t poly_count,
+                                 const CaveUiSlot *slots,
+                                 uint32_t slot_count,
+                                 uint32_t next_render_seq);
+
+// Opt-in XO-safe AutoSave Guard & reversible Cheat State Unlock
+bool ps5_injector_clear_cheat_save_block(const Ps5GameSession *sess, uint32_t *out_cleared_mask);
+bool ps5_injector_set_cheat_unlock(const Ps5GameSession *sess,
+                                   CheatUnlockCache *cache,
+                                   bool enable,
+                                   char *out_msg, size_t out_cap);
+
+// Direct XO-safe engine helpers (spawner, clock, seasons, timecycle filters)
+bool ps5_injector_lookup_model(const Ps5GameSession *sess, uint64_t hash, uint32_t *out_model);
+bool ps5_injector_prep_stream(const Ps5GameSession *sess, uint32_t model);
+bool ps5_injector_read_last_cheat_veh(const Ps5GameSession *sess, uint32_t *out_handle);
+bool ps5_injector_write_last_cheat_veh(const Ps5GameSession *sess, uint32_t handle);
+bool ps5_injector_resolve_veh_handle(const Ps5GameSession *sess, uint32_t handle,
+                                     uint64_t *out_ptr, float out_xform[12], float out_pos[3]);
+bool ps5_injector_read_entity_pos(const Ps5GameSession *sess, uint64_t ent_ptr, float out_pos[3]);
+bool ps5_injector_read_game_clock(const Ps5GameSession *sess, int *out_hour, int *out_min, int *out_sec);
+bool ps5_injector_read_cheat_rva(const Ps5GameSession *sess, uint8_t table_idx, uint64_t *out_rva);
+bool ps5_injector_unlock_weather(const Ps5GameSession *sess);
+bool ps5_injector_set_season(const Ps5GameSession *sess, uint32_t season_hash);
+
+// Direct built-in Timecycle Color Filter (zero patches/unlocks needed)
+bool ps5_injector_find_tc_modifier(const Ps5GameSession *sess, uint32_t hash, int32_t *out_idx);
+bool ps5_injector_read_tc_slot(const Ps5GameSession *sess, uint8_t *out_on, int32_t *out_idx, float *out_str);
+bool ps5_injector_write_tc_slot(const Ps5GameSession *sess, uint8_t on, int32_t idx, float strength);
+
+// Optional add-on detection & live control (VI-Patch & EizoVoid GTA VI Patches)
+bool ps5_injector_probe_vipatch(const Ps5GameSession *sess, ViPatchAddon *out);
+bool ps5_injector_apply_vipatch_cmd(const Ps5GameSession *sess, ViPatchAddon *vp,
+                                    ViPatchItemId item, int delta,
+                                    uint32_t *out_chord_mask,
+                                    char *out_msg, size_t out_cap);
+bool ps5_injector_probe_ps5patches(const Ps5GameSession *sess, const ViPatchAddon *vip, Ps5PatchesAddon *out);
+bool ps5_injector_toggle_fps_counter(const Ps5GameSession *sess, bool *out_visible);
+
+// Command writer to PhoneShared
+bool ps5_injector_write_command(const Ps5GameSession *sess,
+                                uint32_t pad_block_mask,
+                                uint32_t pad_inject_mask,
+                                const PhoneCmdBlock *cmd,
+                                const CaveRpcBlock *rpc,
+                                uint32_t next_cmd_seq);
+#endif
+
+#endif

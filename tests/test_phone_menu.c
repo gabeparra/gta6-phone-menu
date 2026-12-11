@@ -1,0 +1,1008 @@
+#include "addons.h"
+#include "cave_ipc.h"
+#include "phone_app.h"
+#include "ps5_injector.h"
+#include "vanilla_cheats.h"
+#include "vehicles.h"
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_failures = 0;
+
+#define EXPECT(cond, ...)                                                       \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);                \
+            fprintf(stderr, __VA_ARGS__);                                       \
+            fprintf(stderr, "\n");                                              \
+            g_failures++;                                                       \
+        }                                                                       \
+    } while (0)
+
+static PhoneAppInput make_base_input(uint64_t now_us)
+{
+    PhoneAppInput in;
+    memset(&in, 0, sizeof(in));
+    in.phone_open = true;
+    in.on_home_screen = true;
+    in.stock_app_count = 14;
+    in.native_selected_app = PHONE_HIJACK_APP_IDX;
+    in.hijack_box[0] = 161.2f;
+    in.hijack_box[1] = 560.0f;
+    in.hijack_box[2] = 246.5f;
+    in.hijack_box[3] = 656.0f;
+    in.now_us = now_us;
+    in.direct_cf_preset = 0;
+    in.direct_cf_strength = 8;
+    addons_init(&in.addons);
+    return in;
+}
+
+static PhoneAppOutput press_btn(PhoneApp *app, PhoneAppInput *in, uint32_t btn)
+{
+    in->now_us += 100000u;
+    in->buttons = btn;
+    PhoneAppOutput out = phone_app_step(app, in);
+    in->now_us += 60000u;
+    in->buttons = 0u;
+    (void)phone_app_step(app, in);
+    return out;
+}
+
+static void open_app_from_home(PhoneApp *app, PhoneAppInput *in)
+{
+    in->phone_open = true;
+    in->on_home_screen = true;
+    in->native_selected_app = PHONE_HIJACK_APP_IDX;
+    in->buttons = 0u;
+    in->now_us += 50000u;
+    (void)phone_app_step(app, in);
+    PhoneAppOutput out = press_btn(app, in, GAME_PAD_CROSS);
+    EXPECT((out.actions & PHONE_ACT_OPENED) != 0u, "expected PHONE_ACT_OPENED");
+    EXPECT(app->app_open, "expected app_open == true");
+    EXPECT(phone_app_current_page(app) == PHONE_PAGE_ROOT, "expected root page");
+}
+
+// Rows of the open page as rendered: slots 10..14 hold the labels, slots 15..19 the right-side
+// value (plain "N >" submenu count, or a pill when has_bg is set).
+static void expect_row(const CaveUiSlot *slots, int row, const char *label, const char *value, bool pill)
+{
+    EXPECT(strstr(slots[10 + row].html, label) != NULL,
+           "row %d label should be '%s': %s", row, label, slots[10 + row].html);
+    EXPECT(strstr(slots[15 + row].html, value) != NULL,
+           "row %d ('%s') value should be '%s': %s", row, label, value, slots[15 + row].html);
+    EXPECT((slots[15 + row].has_bg != 0u) == pill,
+           "row %d ('%s') pill background should be %d", row, label, (int)pill);
+}
+
+static void test_standalone_root_without_addons(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(1000000u);
+
+    EXPECT(!addons_any_detected(&in.addons), "standalone must detect zero add-ons");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in) == 6,
+           "standalone root must have 6 rows (5 core + Settings, no Flying Cars/Add-Ons), got %d",
+           phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in));
+
+    open_app_from_home(&app, &in);
+
+    // Row 0 -> Instant Cheats
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_CHEAT_CAT, "row 0 should open Instant Cheats");
+    EXPECT(phone_app_current_param(&app) == (int)VCHEAT_CAT_INSTANT, "param should be VCHEAT_CAT_INSTANT");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_ROOT, "circle returns to root");
+    EXPECT(phone_app_selected_row(&app) == 0, "root selection preserved at 0");
+
+    // Row 1 -> Vehicles Hub
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_VEHICLES_HUB, "row 1 should open Vehicles Hub");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+    EXPECT(phone_app_selected_row(&app) == 1, "root selection preserved at 1");
+
+    // Row 2 -> Player & Wanted
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_CHEAT_CAT &&
+           phone_app_current_param(&app) == (int)VCHEAT_CAT_PLAYER,
+           "row 2 should open Player & Wanted");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Row 3 -> Weapons & Chaos
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_CHEAT_CAT &&
+           phone_app_current_param(&app) == (int)VCHEAT_CAT_WEAPONS,
+           "row 3 should open Weapons & Chaos");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Row 4 -> World & Filters
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_WORLD_HUB, "row 4 should open World & Filters");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Row 5 -> Settings
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_SETTINGS, "row 5 should open Settings");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Circle on root closes app
+    PhoneAppOutput out = press_btn(&app, &in, GAME_PAD_CIRCLE);
+    EXPECT((out.actions & PHONE_ACT_CLOSED) != 0u, "circle on root closes app");
+    EXPECT(!app.app_open, "app_open should be false");
+}
+
+static void test_vehicles_catalog_and_subcategories(void)
+{
+    EXPECT(vehicle_cat_count() == VEHICLE_CAT_COUNT, "expected %d vehicle categories", VEHICLE_CAT_COUNT);
+
+    bool seen[VEHICLE_TOTAL_COUNT + 1];
+    memset(seen, 0, sizeof(seen));
+    int total = 0;
+
+    for (int c = 0; c < VEHICLE_CAT_COUNT; c++) {
+        const char *cname = vehicle_cat_name(c);
+        int cnt = vehicle_cat_item_count(c);
+        EXPECT(cname != NULL && cname[0] != '\0', "cat %d missing name", c);
+        EXPECT(cnt > 0, "cat %d (%s) empty", c, cname ? cname : "?");
+        for (int i = 0; i < cnt; i++) {
+            const VehicleEntry *e = vehicle_cat_item(c, i);
+            EXPECT(e != NULL, "cat %d item %d NULL", c, i);
+            if (!e) continue;
+            EXPECT(e->id >= 1u && e->id <= VEHICLE_TOTAL_COUNT, "bad vehicle id %u", e->id);
+            EXPECT(!seen[e->id], "duplicate vehicle id %u", e->id);
+            seen[e->id] = true;
+            EXPECT(e->cat == (uint8_t)c, "cat mismatch for id %u", e->id);
+            EXPECT(e->hash != 0u, "zero hash for id %u (%s)", e->id, e->name);
+            EXPECT(e->name != NULL && e->name[0] != '\0', "empty name for id %u", e->id);
+            EXPECT(vehicle_by_id(e->id) == e, "vehicle_by_id mismatch for %u", e->id);
+            EXPECT(vehicle_is_aircraft(e->id) == (c == VEHICLE_AIRCRAFT_CAT),
+                   "aircraft flag mismatch for id %u (%s)", e->id, e->name);
+            total++;
+        }
+    }
+    EXPECT(total == VEHICLE_TOTAL_COUNT, "expected %d total vehicles, got %d", VEHICLE_TOTAL_COUNT, total);
+
+    // Multi-level navigation: Root -> Vehicles -> Vehicle Actions / Super & Hyper -> Spawn
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(2000000u);
+    open_app_from_home(&app, &in);
+
+    // Go to Vehicles (row 1)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_VEHICLES_HUB, "in Vehicles hub");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_VEHICLES_HUB, 0, &in) == VEHICLE_CAT_COUNT + 1,
+           "Vehicles hub must have Vehicle Actions + 11 categories");
+
+    // Row 0 = Vehicle Actions
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_CHEAT_CAT &&
+           phone_app_current_param(&app) == (int)VCHEAT_CAT_VEH_ACTIONS,
+           "row 0 of Vehicles should be Vehicle Actions");
+    EXPECT(vanilla_cheat_cat_count(VCHEAT_CAT_VEH_ACTIONS) >= 3, "expected >=3 vehicle actions");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Row 1 = cat 0 (Super & Hyper), scroll down 2, spawn
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_VEH_CAT && phone_app_current_param(&app) == 0,
+           "row 1 of Vehicles should open category 0");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput sp = press_btn(&app, &in, GAME_PAD_CROSS);
+    const VehicleEntry *want = vehicle_cat_item(0, 2);
+    EXPECT((sp.actions & PHONE_ACT_SPAWN_VEHICLE) != 0u, "Cross in vehicle category must spawn");
+    EXPECT(want != NULL && sp.requested_vehicle_id == want->id,
+           "requested_vehicle_id mismatch: got %u want %u",
+           sp.requested_vehicle_id, want ? want->id : 0u);
+
+    // Pop back to Vehicles hub -> cursor must still be on row 1
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_VEHICLES_HUB &&
+           phone_app_selected_row(&app) == 1,
+           "popping from vehicle category must preserve hub row 1");
+}
+
+static void test_world_seasons_and_direct_color_filters(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(3000000u);
+    open_app_from_home(&app, &in);
+
+    // Navigate to World & Filters (row 4 in standalone)
+    for (int i = 0; i < 4; i++)
+        (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_WORLD_HUB, "expected World & Filters hub");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_WORLD_HUB, 0, &in) == 4, "World hub must have 4 submenus");
+
+    // Row 1 -> Seasons (4 direct seasons)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_CHEAT_CAT &&
+           phone_app_current_param(&app) == (int)VCHEAT_CAT_SEASONS,
+           "row 1 should open Seasons");
+    EXPECT(vanilla_cheat_cat_count(VCHEAT_CAT_SEASONS) == 4, "expected 4 seasons");
+    PhoneAppOutput sea = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((sea.actions & PHONE_ACT_RUN_CHEAT) != 0u, "Cross on season should run direct action");
+    const VanillaCheat *winter = vanilla_cheat_by_id(sea.requested_cheat_id);
+    EXPECT(winter != NULL && winter->action_id == VACT_SEASON_WINTER, "row 0 should be Winter");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Row 2 -> Color Filters (Direct XO-safe built-in)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_DIRECT_CF, "row 2 should open Direct Color Filters");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_DIRECT_CF, 0, &in) == DIRECT_CF_COUNT + 1,
+           "Direct CF page should have Strength + %d presets", DIRECT_CF_COUNT);
+
+    // Row 0 is Strength (starts at 8): Right -> 9, Left -> 7
+    PhoneAppOutput sr = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT((sr.actions & PHONE_ACT_DIRECT_CF_CHANGE) != 0u && sr.want_direct_cf_strength == 9,
+           "Strength right should bump 8->9, got %d", sr.want_direct_cf_strength);
+    in.direct_cf_strength = sr.want_direct_cf_strength;
+    PhoneAppOutput sl = press_btn(&app, &in, GAME_PAD_LEFT);
+    EXPECT((sl.actions & PHONE_ACT_DIRECT_CF_CHANGE) != 0u && sl.want_direct_cf_strength == 8,
+           "Strength left should drop 9->8, got %d", sl.want_direct_cf_strength);
+
+    // Row 2 is Preset 1 (Vice Neon)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput cf = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((cf.actions & PHONE_ACT_DIRECT_CF_CHANGE) != 0u && cf.want_direct_cf_preset == 1,
+           "Row 2 should select preset 1, got %d", cf.want_direct_cf_preset);
+    EXPECT(direct_cf_preset(1) != NULL && direct_cf_preset(1)->hash != 0u, "preset 1 must have non-zero hash");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Row 3 -> Vanilla Filters (16 codes)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_CHEAT_CAT &&
+           phone_app_current_param(&app) == (int)VCHEAT_CAT_VANILLA_FILTERS,
+           "row 3 should open Vanilla Filters");
+    EXPECT(vanilla_cheat_cat_count(VCHEAT_CAT_VANILLA_FILTERS) == 16, "expected 16 vanilla screen filters");
+}
+
+static void test_flying_cars_submenus_and_auto_unwind(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(4000000u);
+    in.addons.fly.detected = true;
+    in.addons.fly.attached = true;
+    in.addons.fly.in_gameplay = true;
+    in.addons.fly.in_vehicle = true;
+    in.addons.fly.lift = 1.0f;
+    in.addons.fly.thrust = 1.0f;
+    in.addons.fly.drag = 1.0f;
+    snprintf(in.addons.fly.phase, sizeof(in.addons.fly.phase), "flight");
+
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in) == 8,
+           "root with Flying Cars detected must have 8 rows (Flying Cars + Add-Ons + 5 core + Settings), got %d",
+           phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in));
+
+    open_app_from_home(&app, &in);
+
+    // Root row 0 is a submenu hub: it shows "3 >" (Controls, Tuning, Presets) whether or not
+    // flight is armed, never the On/Off pill.
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t ccnt = 0;
+    for (int armed = 0; armed <= 1; armed++) {
+        in.addons.fly.enabled = (armed != 0);
+        (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+        expect_row(slots, 0, "Flying Cars", "3 >", false);
+        EXPECT(strstr(slots[15].html, "On") == NULL && strstr(slots[15].html, "Off") == NULL,
+               "root Flying Cars badge must not be On/Off (armed=%d): %s", armed, slots[15].html);
+        expect_row(slots, 1, "Add-Ons", "1 >", false);
+        expect_row(slots, 2, "Instant Cheats", " >", false);
+    }
+    in.addons.fly.enabled = false;
+
+    // Row 1 -> Add-Ons hub, where Flying Cars carries the same "3 >" badge
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_ADDONS_HUB, "row 1 opens Add-Ons hub");
+    in.addons.fly.enabled = true;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "Flying Cars", "3 >", false);
+    in.addons.fly.enabled = false;
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+    (void)press_btn(&app, &in, GAME_PAD_UP);
+
+    // Row 0 -> Flying Cars Hub (3 submenus)
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_FLYING_HUB, "row 0 opens Flying Cars hub");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_FLYING_HUB, 0, &in) == 3, "Flying hub must have 3 submenus");
+
+    // Inside the hub, Flight Controls keeps the live On/Off pill.
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "Flight Controls", "Off", true);
+    in.addons.fly.enabled = true;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "Flight Controls", "On", true);
+    in.addons.fly.enabled = false;
+
+    // Submenu 0 -> Flight Controls (4 toggles)
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_FLY_CONTROLS, "opens Flight Controls");
+    PhoneAppOutput f0 = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((f0.actions & PHONE_ACT_FLY_TOGGLE) != 0u && f0.want_fly_enabled, "row 0 toggles Flying Mode");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput f1 = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((f1.actions & PHONE_ACT_FLY_CRUISE) != 0u && f1.want_fly_cruise, "row 1 toggles Auto-Cruise");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput f2 = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((f2.actions & PHONE_ACT_FLY_SOFT) != 0u && f2.want_fly_soft, "row 2 toggles Soft Landing");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput f3 = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((f3.actions & PHONE_ACT_FLY_NPC) != 0u && f3.want_fly_npc, "row 3 toggles NPC Float");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Submenu 1 -> Flight Tuning (Lift, Thrust, Drag, Reset Defaults)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_FLY_TUNING, "opens Flight Tuning");
+    PhoneAppOutput tr = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT((tr.actions & PHONE_ACT_FLY_TUNING) != 0u && fabsf(tr.want_fly_lift - 1.05f) < 0.01f,
+           "Lift Right should bump 1.00->1.05, got %.2f", tr.want_fly_lift);
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput rst = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((rst.actions & PHONE_ACT_FLY_RESET) != 0u, "row 3 should reset flight tuning");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // Submenu 2 -> Flight Presets (4 presets)
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_FLY_PRESETS, "opens Flight Presets");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput pr = press_btn(&app, &in, GAME_PAD_CROSS);
+    const FlyingCarsPreset *want_p = addons_flying_preset(2);
+    EXPECT((pr.actions & PHONE_ACT_FLY_TUNING) != 0u && want_p != NULL &&
+           fabsf(pr.want_fly_lift - want_p->lift) < 0.01f &&
+           fabsf(pr.want_fly_thrust - want_p->thrust) < 0.01f,
+           "Preset 2 must apply exact lift/thrust/drag");
+
+    // Auto-unwind: Flying Cars disconnects while user is deep inside Flight Presets (depth 3)
+    in.addons.fly.detected = false;
+    in.now_us += 100000u;
+    in.buttons = 0u;
+    (void)phone_app_step(&app, &in);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_ROOT && app.depth == 1,
+           "disconnecting Flying Cars must unwind back to Root (got page %d depth %d)",
+           (int)phone_app_current_page(&app), app.depth);
+}
+
+static void test_addons_visible_on_first_screen(void)
+{
+    // VI-Patch only (no Flying Cars): Add-Ons leads the root list.
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(4500000u);
+    in.addons.vip.detected = true;
+    in.addons.vip.installed_mask = VIPF_FIRST_PERSON | VIPF_FOV | VIPF_60FPS | VIPF_WEATHER_FIX;
+    in.addons.vip.active_mask = VIPF_FIRST_PERSON | VIPF_WEATHER_FIX;
+
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in) == 7,
+           "root with one add-on suite must have 7 rows (Add-Ons + 5 core + Settings), got %d",
+           phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in));
+    open_app_from_home(&app, &in);
+    EXPECT(phone_app_scroll_top(&app) == 0 && phone_app_selected_row(&app) == 0, "root opens at the top");
+
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t ccnt = 0;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "Add-Ons", "1 >", false);
+    expect_row(slots, 1, "Instant Cheats", " >", false);
+    expect_row(slots, 2, "Vehicles", "254 >", false);
+
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_ADDONS_HUB, "row 0 opens Add-Ons hub");
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "VI-Patch", "3 >", false);
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+
+    // All three suites: Flying Cars and Add-Ons ("3 >") both sit inside the 5 visible rows,
+    // and every other root row is still reachable in its old relative order.
+    in.addons.fly.detected = true;
+    in.addons.ps5p.detected = true;
+    in.addons.ps5p.installed_mask = PS5PF_FPS_COUNTER;
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_ROOT, 0, &in) == 8, "3 suites: 8 root rows");
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "Flying Cars", "3 >", false);
+    expect_row(slots, 1, "Add-Ons", "3 >", false);
+    expect_row(slots, 2, "Instant Cheats", " >", false);
+    expect_row(slots, 3, "Vehicles", "254 >", false);
+    expect_row(slots, 4, "Player", " >", false);
+
+    static const PhonePageId want_page[8] = {
+        PHONE_PAGE_FLYING_HUB, PHONE_PAGE_ADDONS_HUB, PHONE_PAGE_CHEAT_CAT, PHONE_PAGE_VEHICLES_HUB,
+        PHONE_PAGE_CHEAT_CAT, PHONE_PAGE_CHEAT_CAT, PHONE_PAGE_WORLD_HUB, PHONE_PAGE_SETTINGS
+    };
+    static const int want_param[8] = {
+        0, 0, (int)VCHEAT_CAT_INSTANT, 0, (int)VCHEAT_CAT_PLAYER, (int)VCHEAT_CAT_WEAPONS, 0, 0
+    };
+    for (int r = 0; r < 8; r++) {
+        EXPECT(phone_app_selected_row(&app) == r, "root cursor should be on row %d", r);
+        (void)press_btn(&app, &in, GAME_PAD_CROSS);
+        EXPECT(phone_app_current_page(&app) == want_page[r] && phone_app_current_param(&app) == want_param[r],
+               "root row %d opened page %d param %d", r, (int)phone_app_current_page(&app),
+               phone_app_current_param(&app));
+        (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+        (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    }
+}
+
+static void test_vipatch_v16_status_rows(void)
+{
+    // Boot-time rows of a v1.6 install render as green status pills and never emit a command;
+    // chord rows (First Person R3+Right, No Clothing R3+Down) and the FOV slider still do.
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(4800000u);
+    ViPatchAddon *vp = &in.addons.vip;
+    vp->detected = true;
+    vp->installed_mask = VIPF_FIRST_PERSON | VIPF_NO_CLOTHING | VIPF_FOV | VIPF_MANDY |
+                         VIPF_NO_DOF | VIPF_ULTRAWIDE | VIPF_60FPS | VIPF_1080P | VIPF_PRO_PSSR |
+                         VIPF_UNCENSORED | VIPF_WEATHER_FIX | VIPF_SKIP_INTRO | VIPF_CLOSE_FIX |
+                         VIPF_HIDDEN_SETTINGS;
+    vp->active_mask = VIPF_NO_DOF | VIPF_UNCENSORED;
+    vp->ultrawide = 1u;
+    vp->fov_tp_pct = 150u;
+
+    app.phone_open = true;
+    app.app_open = true;
+    app.depth = 3;
+    app.stack[0].page = PHONE_PAGE_ROOT;
+    app.stack[1].page = PHONE_PAGE_VIPATCH_HUB;
+    app.stack[2].page = PHONE_PAGE_VIPATCH_SUB;
+
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t ccnt = 0;
+
+    app.stack[2].param = (int)VIP_SUB_VISUALS;
+    app.stack[2].selected_row = 0;
+    app.stack[2].scroll_top = 0;
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_VIPATCH_SUB, (int)VIP_SUB_VISUALS, &in) == 5, "5 Visuals rows");
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "No Depth of Fld", "On", true);
+    expect_row(slots, 1, "Ultrawide", "21:9", true);
+    expect_row(slots, 2, "Frame Rate", "60 FPS", true);
+    expect_row(slots, 3, "Resolution", "1080p", true);
+    expect_row(slots, 4, "PS5 Pro Preset", "PSSR", true);
+    for (int r = 1; r < 5; r++) {
+        app.stack[2].selected_row = r;
+        PhoneAppOutput o = press_btn(&app, &in, GAME_PAD_CROSS);
+        EXPECT((o.actions & PHONE_ACT_VIPATCH_CMD) == 0u, "Visuals status row %d must not send a command", r);
+        o = press_btn(&app, &in, GAME_PAD_RIGHT);
+        EXPECT((o.actions & PHONE_ACT_VIPATCH_CMD) == 0u, "Visuals status row %d must ignore Right", r);
+    }
+
+    app.stack[2].param = (int)VIP_SUB_GORE_WORLD;
+    app.stack[2].selected_row = 0;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "Uncensored", "On", true);
+    expect_row(slots, 1, "Weather Fix", "On", true);
+    expect_row(slots, 2, "Skip Intro Logos", "On", true);
+    expect_row(slots, 3, "Close Game Fix", "On", true);
+    expect_row(slots, 4, "Hidden Settings", "On", true);
+    for (int r = 1; r < 5; r++) {
+        app.stack[2].selected_row = r;
+        PhoneAppOutput o = press_btn(&app, &in, GAME_PAD_CROSS);
+        EXPECT((o.actions & PHONE_ACT_VIPATCH_CMD) == 0u, "World status row %d must not send a command", r);
+    }
+
+    app.stack[2].param = (int)VIP_SUB_CAMERA;
+    app.stack[2].selected_row = 0;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    expect_row(slots, 0, "First Person", "Tog", true);
+    expect_row(slots, 1, "No Clothing", "Tog", true);
+    expect_row(slots, 2, "3rd Person FOV", "150%", false);
+    expect_row(slots, 3, "Mandy for Lucia", "On", true);
+    PhoneAppOutput fp = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((fp.actions & PHONE_ACT_VIPATCH_CMD) != 0u && fp.vipatch_item == VIP_ITEM_FIRST_PERSON,
+           "First Person row must trigger the R3+Right chord command");
+    app.stack[2].selected_row = 1;
+    PhoneAppOutput nc = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((nc.actions & PHONE_ACT_VIPATCH_CMD) != 0u && nc.vipatch_item == VIP_ITEM_NO_CLOTHING,
+           "No Clothing row must trigger the R3+Down chord command");
+    app.stack[2].selected_row = 2;
+    PhoneAppOutput fov = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT((fov.actions & PHONE_ACT_VIPATCH_CMD) != 0u && fov.vipatch_item == VIP_ITEM_FOV_TP &&
+           fov.vipatch_delta == 1, "FOV slider must step on Right");
+    app.stack[2].selected_row = 3;
+    PhoneAppOutput mandy = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((mandy.actions & PHONE_ACT_VIPATCH_CMD) == 0u, "Mandy status row must not send a command");
+}
+
+static void test_home_pill_font_and_no_news_flash(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(5000000u);
+
+    // Hover News icon on home screen
+    PhoneAppOutput out = phone_app_step(&app, &in);
+    EXPECT(out.hide_native_label, "must hide native 'News' label while hovering News");
+
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t ccnt = 0;
+    uint32_t scnt = phone_app_build_ui(&app, &in, circles, &ccnt, NULL, NULL, slots);
+    EXPECT(ccnt >= 2u, "home screen icon needs concentric circles");
+    EXPECT(scnt == 1u, "focused home screen needs exactly the bottom pill slot, got %u", scnt);
+
+    bool found_pill = false;
+    for (uint32_t i = 0; i < scnt; i++) {
+        if (strstr(slots[i].html, "Cheats") != NULL) {
+            found_pill = true;
+            EXPECT(strstr(slots[i].html, "$font15") != NULL,
+                   "home pill must use $font15 (robin_pro_regular): %s", slots[i].html);
+            EXPECT(strstr(slots[i].html, "size=\"30\"") != NULL,
+                   "home pill must use 30pt: %s", slots[i].html);
+            EXPECT(strstr(slots[i].html, "<b>") == NULL,
+                   "home pill must NOT be bolded: %s", slots[i].html);
+            EXPECT(slots[i].has_bg == 0u, "home pill must sit over native H13 with has_bg=0");
+            EXPECT(fabsf(slots[i].num[6] - 0.85f) < 0.005f,
+                   "home pill scaleX must be 0.85, got %.3f", slots[i].num[6]);
+        }
+    }
+    EXPECT(found_pill, "home pill slot with 'Cheats' not found");
+
+    // Transition gap (native_selected_app == -1 for 100ms): MUST hold hide_native_label = true (zero News flash!)
+    in.native_selected_app = -1;
+    in.now_us += 100000u;
+    out = phone_app_step(&app, &in);
+    EXPECT(out.hide_native_label, "hide_native_label must stay true during sel==-1 transition gap");
+
+    // Once user lands on another stock app (e.g. app 4), release native label immediately
+    in.native_selected_app = 4;
+    in.now_us += 20000u;
+    out = phone_app_step(&app, &in);
+    EXPECT(!out.hide_native_label, "hide_native_label must clear when another stock app is selected");
+}
+
+static uint32_t fill_rgb(const float fill[2])
+{
+    return (uint32_t)fill[0];
+}
+
+// Every wand vertex must land strictly inside the tile box so the glyph never spills past the disc.
+static void expect_wand_polys(const CaveUiPoly *polys, uint32_t pcnt, const float box[4], const char *label)
+{
+    static const uint32_t kCols[8] = {
+        0xFFFFFFu, 0xFFE8A3u, 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFu, 0xFFE8A3u, 0xFFE8A3u
+    };
+    EXPECT(pcnt == 8u, "%s: wand glyph needs 8 polygons, got %u", label, pcnt);
+    if (pcnt != 8u)
+        return;
+    for (uint32_t k = 0; k < pcnt; k++) {
+        EXPECT(polys[k].pt_count == 4u, "%s: poly %u must be a quad, got %u pts", label, k, polys[k].pt_count);
+        EXPECT(fill_rgb(polys[k].fill) == kCols[k], "%s: poly %u color 0x%06X", label, k, fill_rgb(polys[k].fill));
+        EXPECT(polys[k].fill[1] == 1.0f, "%s: poly %u must be opaque", label, k);
+        for (uint32_t i = 0; i < polys[k].pt_count && i < CAVE_UI_MAX_POLY_PTS; i++) {
+            float x = polys[k].pts[i][0], y = polys[k].pts[i][1];
+            EXPECT(x > box[0] && x < box[2] && y > box[1] && y < box[3],
+                   "%s: poly %u pt %u (%.2f, %.2f) outside tile [%.1f..%.1f]x[%.1f..%.1f]",
+                   label, k, i, x, y, box[0], box[2], box[1], box[3]);
+        }
+    }
+}
+
+static void test_home_icon_wand_vector_glyph(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(5500000u);
+    const float *box = in.hijack_box;
+    float iw = box[2] - box[0], ih = box[3] - box[1];
+
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiPoly polys[CAVE_UI_MAX_POLYS];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t ccnt = 0, pcnt = 0;
+
+    // Unfocused (another stock app selected): coral discs + wand, and NO text slot at all.
+    in.native_selected_app = 4;
+    (void)phone_app_step(&app, &in);
+    EXPECT(!app.icon_focused, "icon must be unfocused while app 4 is selected");
+    uint32_t scnt = phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(scnt == 0u, "unfocused home icon must emit 0 text slots, got %u", scnt);
+    EXPECT(slots[0].visible == 0u && slots[0].html[0] == '\0', "unfocused slot 0 must stay blank: %s", slots[0].html);
+    EXPECT(ccnt == 2u, "unfocused home icon needs 2 discs, got %u", ccnt);
+    EXPECT(fill_rgb(circles[0].fill) == 0xC2225Cu && fill_rgb(circles[1].fill) == 0xE83677u,
+           "idle discs must be Vice coral, got 0x%06X / 0x%06X", fill_rgb(circles[0].fill), fill_rgb(circles[1].fill));
+    expect_wand_polys(polys, pcnt, box, "unfocused");
+    for (uint32_t k = pcnt; k < CAVE_UI_MAX_POLYS; k++)
+        EXPECT(polys[k].pt_count == 0u, "unused poly %u must stay empty", k);
+    // Shaft start (2.7, 18.5) mapped through the 21% inset / 58% span transform.
+    EXPECT(fabsf(polys[0].pts[0][0] - (box[0] + iw * 0.21f + 2.7f * iw * 0.58f / 24.0f)) < 0.01f &&
+           fabsf(polys[0].pts[0][1] - (box[1] + ih * 0.21f + 18.5f * ih * 0.58f / 24.0f)) < 0.01f,
+           "wand shaft origin mismapped: (%.3f, %.3f)", polys[0].pts[0][0], polys[0].pts[0][1]);
+    for (uint32_t i = 0; i < scnt; i++)
+        EXPECT(strstr(slots[i].html, "CHT") == NULL, "placeholder CHT text must be gone");
+
+    // Focused: white ring first, coral discs, wand, and only the bottom "Cheats" pill as slot 0.
+    in.native_selected_app = PHONE_HIJACK_APP_IDX;
+    in.now_us += 20000u;
+    PhoneAppOutput out = phone_app_step(&app, &in);
+    EXPECT(app.icon_focused && out.ui_dirty, "landing on the tile must focus it and mark the UI dirty");
+    scnt = phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(scnt == 1u, "focused home icon must emit exactly 1 slot, got %u", scnt);
+    EXPECT(strstr(slots[0].html, "Cheats") != NULL && strstr(slots[0].html, "CHT") == NULL,
+           "focused slot 0 must be the Cheats pill: %s", slots[0].html);
+    EXPECT(slots[0].visible == 1u && slots[0].num[0] == 178.0f && slots[0].num[1] == 864.0f &&
+           slots[0].num[3] == 46.0f && fabsf(slots[0].num[6] - 0.85f) < 0.005f,
+           "pill must sit at the bottom pill coords, got (%.1f, %.1f) h=%.1f sx=%.2f",
+           slots[0].num[0], slots[0].num[1], slots[0].num[3], slots[0].num[6]);
+    EXPECT(slots[1].visible == 0u, "focused home screen must not emit a second slot");
+    EXPECT(ccnt == 3u, "focused home icon needs ring + 2 discs, got %u", ccnt);
+    EXPECT(fill_rgb(circles[0].fill) == 0xF5F5F7u, "focus ring must be drawn first in 0xF5F5F7");
+    EXPECT(fill_rgb(circles[1].fill) == 0xC2225Cu && fill_rgb(circles[2].fill) == 0xE83677u,
+           "focused idle discs must stay Vice coral");
+    expect_wand_polys(polys, pcnt, box, "focused");
+
+    // Focus moves off the tile: slot count drops 1 -> 0, which must be pushed so the cave hides the pill.
+    in.native_selected_app = 4;
+    in.now_us += 20000u;
+    out = phone_app_step(&app, &in);
+    EXPECT(!app.icon_focused && out.ui_dirty, "leaving the tile must mark the UI dirty for a re-render");
+    scnt = phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(scnt == 0u && slots[0].visible == 0u, "pill slot must clear after focus leaves (scnt=%u)", scnt);
+    EXPECT(ccnt == 2u, "unfocused icon stays drawn after focus leaves, got %u discs", ccnt);
+    expect_wand_polys(polys, pcnt, box, "after focus leaves");
+
+    // Active state: emerald discs under the same wand, for direct toggles and for Flying Cars.
+    in.direct_toggles_mask = 1u;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(ccnt == 2u && fill_rgb(circles[0].fill) == 0x1F7A38u && fill_rgb(circles[1].fill) == 0x2FB350u,
+           "direct toggle must turn the discs emerald, got 0x%06X / 0x%06X",
+           fill_rgb(circles[0].fill), fill_rgb(circles[1].fill));
+    expect_wand_polys(polys, pcnt, box, "active (direct toggle)");
+    in.direct_toggles_mask = 0u;
+    in.addons.fly.detected = true;
+    in.addons.fly.enabled = true;
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(fill_rgb(circles[0].fill) == 0x1F7A38u && fill_rgb(circles[1].fill) == 0x2FB350u,
+           "Flying Cars enabled must turn the discs emerald");
+    expect_wand_polys(polys, pcnt, box, "active (Flying Cars)");
+    in.native_selected_app = PHONE_HIJACK_APP_IDX;
+    in.now_us += 20000u;
+    (void)phone_app_step(&app, &in);
+    (void)phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(ccnt == 3u && fill_rgb(circles[0].fill) == 0xF5F5F7u &&
+           fill_rgb(circles[1].fill) == 0x1F7A38u && fill_rgb(circles[2].fill) == 0x2FB350u,
+           "focused + active must be white ring over emerald discs");
+    in.addons.fly.detected = false;
+    in.addons.fly.enabled = false;
+
+    // Without a measured tile box the glyph falls back to the default News box, still inside its disc.
+    PhoneAppInput def = in;
+    memset(def.hijack_box, 0, sizeof(def.hijack_box));
+    (void)phone_app_build_ui(&app, &def, circles, &ccnt, polys, &pcnt, slots);
+    float ring[4] = {circles[0].rect[0], circles[0].rect[1],
+                     circles[0].rect[0] + circles[0].rect[2], circles[0].rect[1] + circles[0].rect[3]};
+    expect_wand_polys(polys, pcnt, ring, "default News box");
+
+    // App open (Mode B): no icon geometry at all.
+    open_app_from_home(&app, &in);
+    scnt = phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(scnt > 0u && ccnt == 0u && pcnt == 0u,
+           "open app must emit slots only (scnt=%u ccnt=%u pcnt=%u)", scnt, ccnt, pcnt);
+    EXPECT(polys[0].pt_count == 0u, "open app must zero the polygon table");
+    (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+    EXPECT(!app.app_open, "Circle at root closes the app");
+
+    // Off the home screen (stock app open): nothing drawn.
+    in.on_home_screen = false;
+    in.now_us += 20000u;
+    out = phone_app_step(&app, &in);
+    EXPECT(out.ui_dirty, "leaving the home screen must push a re-render");
+    pcnt = 77u;
+    scnt = phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(scnt == 0u && ccnt == 0u && pcnt == 0u,
+           "off home screen must draw nothing (scnt=%u ccnt=%u pcnt=%u)", scnt, ccnt, pcnt);
+
+    // Phone closed: nothing drawn, and a NULL polygon table stays safe on the home screen.
+    in.on_home_screen = true;
+    in.phone_open = false;
+    in.now_us += 20000u;
+    (void)phone_app_step(&app, &in);
+    pcnt = 77u;
+    scnt = phone_app_build_ui(&app, &in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(scnt == 0u && ccnt == 0u && pcnt == 0u,
+           "closed phone must draw nothing (scnt=%u ccnt=%u pcnt=%u)", scnt, ccnt, pcnt);
+    in.phone_open = true;
+    in.now_us += 20000u;
+    (void)phone_app_step(&app, &in);
+    pcnt = 77u;
+    scnt = phone_app_build_ui(&app, &in, circles, &ccnt, NULL, &pcnt, slots);
+    EXPECT(pcnt == 0u && ccnt >= 2u, "NULL polygon table must report 0 polygons and keep the discs");
+}
+
+static void verify_page_ui(PhoneApp *app, const PhoneAppInput *in, const char *label)
+{
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    CaveUiPoly polys[CAVE_UI_MAX_POLYS];
+    uint32_t ccnt = 0, pcnt = 77u;
+    uint32_t scnt = phone_app_build_ui(app, in, circles, &ccnt, polys, &pcnt, slots);
+    EXPECT(ccnt <= CAVE_UI_MAX_CIRCLES, "%s: circle_count %u overflow", label, ccnt);
+    EXPECT(pcnt == 0u, "%s: open app page must emit no icon polygons, got %u", label, pcnt);
+    EXPECT(scnt > 0u && scnt <= CAVE_UI_MAX_SLOTS, "%s: bad slot_count %u", label, scnt);
+
+    for (uint32_t i = 0; i < scnt; i++) {
+        size_t len = strlen(slots[i].html);
+        EXPECT(len < CAVE_UI_HTML_CAP - 1u,
+               "%s slot %u truncated (%zu bytes): %s", label, i, len, slots[i].html);
+        if (strstr(slots[i].html, "<font") != NULL) {
+            EXPECT(strstr(slots[i].html, "</font>") != NULL,
+                   "%s slot %u missing </font> (truncated?): %s", label, i, slots[i].html);
+        }
+    }
+}
+
+static void test_all_pages_html_never_truncates(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(6000000u);
+
+    // Turn on EVERY add-on & feature with worst-case long badges
+    in.addons.fly.detected = true;
+    in.addons.fly.attached = true;
+    in.addons.fly.in_gameplay = true;
+    in.addons.fly.in_vehicle = true;
+    in.addons.fly.enabled = true;
+    in.addons.fly.cruise_active = true;
+    in.addons.fly.soft_landing = true;
+    in.addons.fly.npc_float = true;
+    in.addons.fly.npc_floating_count = 12;
+    in.addons.fly.speed_mps = 148.5f;
+    in.addons.fly.altitude_m = 324.0f;
+    in.addons.fly.lift = 1.85f;
+    in.addons.fly.thrust = 1.95f;
+    in.addons.fly.drag = 1.50f;
+    snprintf(in.addons.fly.phase, sizeof(in.addons.fly.phase), "flight");
+
+    in.addons.vip.detected = true;
+    in.addons.vip.has_owntog = true;
+    in.addons.vip.has_owntog_cf = true;
+    in.addons.vip.has_owntog_dism = true;
+    in.addons.vip.installed_mask = VIPF_ALL;
+    in.addons.vip.active_mask = VIPF_ALL;
+    in.addons.vip.fov_tp_pct = 135;
+    in.addons.vip.fov_fp_row = 20;
+    in.addons.vip.ultrawide = 2;
+    in.addons.vip.dismember_pct = 100;
+    in.addons.vip.cf_preset = 7;
+    in.addons.vip.cf_strength = 10;
+    in.addons.vip.freecam_on = true;
+    in.addons.vip.freecam_speed = 64.0f;
+
+    in.addons.ps5p.detected = true;
+    in.addons.ps5p.installed_mask = PS5PF_ALL;
+    in.addons.ps5p.fps_counter_visible = true;
+
+    in.direct_cf_preset = 3;
+    in.direct_cf_strength = 10;
+    in.direct_toggles_mask = VTOG_GOD_MODE | VTOG_NO_FALL | VTOG_VEH_GOD | VTOG_FREEZE_TIME;
+    in.save_guard_clears = 42;
+
+    app.phone_open = true;
+    app.app_open = true;
+    app.depth = 2;
+    app.stack[0].page = PHONE_PAGE_ROOT;
+
+    static const PhonePageId simple_pages[] = {
+        PHONE_PAGE_ROOT, PHONE_PAGE_FLYING_HUB, PHONE_PAGE_FLY_CONTROLS,
+        PHONE_PAGE_FLY_TUNING, PHONE_PAGE_FLY_PRESETS, PHONE_PAGE_VEHICLES_HUB,
+        PHONE_PAGE_WORLD_HUB, PHONE_PAGE_DIRECT_CF, PHONE_PAGE_ADDONS_HUB,
+        PHONE_PAGE_VIPATCH_HUB, PHONE_PAGE_PS5PATCHES, PHONE_PAGE_SETTINGS
+    };
+    for (size_t p = 0; p < sizeof(simple_pages) / sizeof(simple_pages[0]); p++) {
+        app.depth = (simple_pages[p] == PHONE_PAGE_ROOT) ? 1 : 2;
+        int top = app.depth - 1;
+        app.stack[top].page = simple_pages[p];
+        app.stack[top].param = 0;
+        int n = phone_app_page_row_count(simple_pages[p], 0, &in);
+        for (int r = 0; r < n; r++) {
+            app.stack[top].selected_row = r;
+            app.stack[top].scroll_top = (r >= PHONE_VISIBLE_ROWS) ? (r - PHONE_VISIBLE_ROWS + 1) : 0;
+            verify_page_ui(&app, &in, phone_app_page_title(simple_pages[p], 0));
+        }
+    }
+
+    // Sweep every single vehicle across all 11 categories!
+    app.depth = 3;
+    for (int c = 0; c < VEHICLE_CAT_COUNT; c++) {
+        app.stack[2].page = PHONE_PAGE_VEH_CAT;
+        app.stack[2].param = c;
+        int n = vehicle_cat_item_count(c);
+        for (int r = 0; r < n; r++) {
+            app.stack[2].selected_row = r;
+            app.stack[2].scroll_top = (r >= PHONE_VISIBLE_ROWS) ? (r - PHONE_VISIBLE_ROWS + 1) : 0;
+            verify_page_ui(&app, &in, vehicle_cat_name(c));
+        }
+    }
+
+    // Sweep every cheat category & every VI-Patch submenu!
+    for (int c = 0; c < (int)VCHEAT_CAT_COUNT; c++) {
+        app.stack[2].page = PHONE_PAGE_CHEAT_CAT;
+        app.stack[2].param = c;
+        int n = vanilla_cheat_cat_count((VanillaCheatCat)c);
+        for (int r = 0; r < n; r++) {
+            app.stack[2].selected_row = r;
+            app.stack[2].scroll_top = (r >= PHONE_VISIBLE_ROWS) ? (r - PHONE_VISIBLE_ROWS + 1) : 0;
+            verify_page_ui(&app, &in, vanilla_cheat_cat_title((VanillaCheatCat)c));
+        }
+    }
+    for (int s = (int)VIP_SUB_CAMERA; s <= (int)VIP_SUB_COLOR_FILTER; s++) {
+        app.stack[2].page = PHONE_PAGE_VIPATCH_SUB;
+        app.stack[2].param = s;
+        int n = phone_app_page_row_count(PHONE_PAGE_VIPATCH_SUB, s, &in);
+        for (int r = 0; r < n; r++) {
+            app.stack[2].selected_row = r;
+            app.stack[2].scroll_top = (r >= PHONE_VISIBLE_ROWS) ? (r - PHONE_VISIBLE_ROWS + 1) : 0;
+            verify_page_ui(&app, &in, phone_app_page_title(PHONE_PAGE_VIPATCH_SUB, s));
+        }
+    }
+}
+
+static void test_vanilla_sequencer_and_chords(void)
+{
+    VanillaCheatSeq seq;
+    vanilla_seq_init(&seq);
+
+    // Find a pad-sequence cheat
+    const VanillaCheat *pad_cheat = NULL;
+    for (int i = 0; i < vanilla_cheat_cat_count(VCHEAT_CAT_VANILLA_FILTERS); i++) {
+        const VanillaCheat *c = vanilla_cheat_in_cat(VCHEAT_CAT_VANILLA_FILTERS, i);
+        if (c && c->kind == VCHEAT_PAD_SEQUENCE && c->seq && c->seq[0]) {
+            pad_cheat = c;
+            break;
+        }
+    }
+    EXPECT(pad_cheat != NULL, "expected at least one pad-sequence cheat");
+    if (pad_cheat) {
+        uint64_t t = 1000000u;
+        EXPECT(vanilla_seq_start(&seq, pad_cheat->id, t), "failed to start pad sequence");
+        uint16_t done_id = 0;
+        bool saw_dpad = false;
+        for (int step = 0; step < 300; step++) {
+            t += 20000u;
+            uint32_t mask = 0;
+            uint16_t did = 0;
+            bool active = vanilla_seq_step(&seq, t, &mask, &did);
+            if (mask & (GAME_PAD_UP | GAME_PAD_DOWN | GAME_PAD_LEFT | GAME_PAD_RIGHT))
+                saw_dpad = true;
+            if (did) done_id = did;
+            if (!active) break;
+        }
+        EXPECT(saw_dpad, "pad sequence should emit D-pad presses");
+        EXPECT(done_id == pad_cheat->id, "pad sequence done_id mismatch");
+    }
+
+    // Chord injection (e.g. VI-Patch R3+Right for First Person)
+    uint64_t t = 2000000u;
+    uint32_t chord = GAME_PAD_R3 | GAME_PAD_RIGHT;
+    EXPECT(vanilla_seq_start_chord(&seq, chord, 120000u, t), "failed to start chord");
+    uint32_t mask = 0;
+    uint16_t did = 0;
+    EXPECT(vanilla_seq_step(&seq, t + 50000u, &mask, &did) && mask == chord,
+           "chord should output exact mask while active");
+    EXPECT(!vanilla_seq_step(&seq, t + 130000u, &mask, &did) && mask == 0u,
+           "chord should complete after dur_us");
+}
+
+static void test_settings_opt_in_toggles_and_unlock_validator(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(7000000u);
+    EXPECT(!in.save_guard_enabled && !in.cheat_unlock_enabled, "Settings toggles must default Off");
+
+    open_app_from_home(&app, &in);
+    for (int i = 0; i < 5; i++)
+        (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_SETTINGS, "entered Settings page");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_SETTINGS, 0, &in) == 2, "Settings has 2 toggles");
+
+    // Row 0: AutoSave Guard toggle On via Cross, then Off via Left
+    PhoneAppOutput s1 = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((s1.actions & PHONE_ACT_SAVE_GUARD_TOG) != 0u && s1.want_save_guard, "AutoSave Guard -> ON");
+    in.save_guard_enabled = true;
+    PhoneAppOutput s2 = press_btn(&app, &in, GAME_PAD_LEFT);
+    EXPECT((s2.actions & PHONE_ACT_SAVE_GUARD_TOG) != 0u && !s2.want_save_guard, "AutoSave Guard -> OFF");
+    in.save_guard_enabled = false;
+
+    // Row 1: Unlock All Cheats toggle On via Right, then Off via Cross
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    PhoneAppOutput u1 = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT((u1.actions & PHONE_ACT_CHEAT_UNLOCK_TOG) != 0u && u1.want_cheat_unlock, "Unlock Cheats -> ON");
+    in.cheat_unlock_enabled = true;
+    in.cheat_unlock_count = 61;
+    verify_page_ui(&app, &in, "Settings (Unlock ON)");
+    in.save_guard_enabled = true;
+    verify_page_ui(&app, &in, "Settings (Both ON)");
+
+    PhoneAppOutput u2 = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((u2.actions & PHONE_ACT_CHEAT_UNLOCK_TOG) != 0u && !u2.want_cheat_unlock, "Unlock Cheats -> OFF");
+
+    // Verify strict ps5_validate_unlock_states()
+    size_t tcnt = 0;
+    const uint32_t *targets = vanilla_unlock_hashes(&tcnt);
+    EXPECT(tcnt == VANILLA_UNLOCK_COUNT, "expected 61 unlock hashes, got %zu", tcnt);
+
+    uint32_t ids[256];
+    uint8_t states[256];
+    memset(ids, 0, sizeof(ids));
+    memset(states, 0, sizeof(states));
+    ids[10] = VANILLA_UNLOCK_STORY_HASH;
+    states[10] = VANILLA_UNLOCK_BIT;
+    for (size_t i = 0; i < tcnt; i++) {
+        ids[20 + i * 3] = targets[i];
+        states[20 + i * 3] = (i % 2 == 0) ? 0u : 1u;
+    }
+
+    uint32_t matched_idx[64];
+    uint32_t entry_cnt = 0;
+    EXPECT(ps5_validate_unlock_states(ids, states, 256, targets, tcnt,
+                                      VANILLA_UNLOCK_STORY_HASH, matched_idx, &entry_cnt),
+           "valid unlock table must pass validation");
+    EXPECT(entry_cnt == VANILLA_UNLOCK_COUNT, "expected 61 matched entries, got %u", entry_cnt);
+
+    // Reject garbage byte in states[]
+    states[5] = 0x80u;
+    EXPECT(!ps5_validate_unlock_states(ids, states, 256, targets, tcnt,
+                                       VANILLA_UNLOCK_STORY_HASH, matched_idx, &entry_cnt),
+           "high-bit garbage in states[] must be rejected");
+    states[5] = 0u;
+
+    // Reject missing STORY unlock bit
+    states[10] = 0u;
+    EXPECT(!ps5_validate_unlock_states(ids, states, 256, targets, tcnt,
+                                       VANILLA_UNLOCK_STORY_HASH, matched_idx, &entry_cnt),
+           "missing STORY unlock bit must be rejected");
+}
+
+int main(void)
+{
+    test_standalone_root_without_addons();
+    test_vehicles_catalog_and_subcategories();
+    test_world_seasons_and_direct_color_filters();
+    test_flying_cars_submenus_and_auto_unwind();
+    test_addons_visible_on_first_screen();
+    test_vipatch_v16_status_rows();
+    test_home_pill_font_and_no_news_flash();
+    test_home_icon_wand_vector_glyph();
+    test_all_pages_html_never_truncates();
+    test_vanilla_sequencer_and_chords();
+    test_settings_opt_in_toggles_and_unlock_validator();
+
+    if (g_failures != 0) {
+        fprintf(stderr, "test_phone_menu: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    printf("test_phone_menu: ALL PASSED (%d vehicles, %d cheats, %d direct filters)\n",
+           VEHICLE_TOTAL_COUNT, vanilla_cheat_total_count(), direct_cf_count());
+    return 0;
+}
