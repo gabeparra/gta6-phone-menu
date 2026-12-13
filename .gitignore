@@ -1,6 +1,7 @@
 build/
 .toolchain/
 captures/
+vehicles.txt
 *.o
 *.elf
 *.bin

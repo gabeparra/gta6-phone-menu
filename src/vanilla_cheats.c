@@ -32,7 +32,7 @@ const DirectColorFilter *direct_cf_preset(int idx)
     return &kDirectColorFilters[idx];
 }
 
-// Categorized cheat catalog (vehicle spawners live in the 11-category 254-vehicle catalog in vehicles.c).
+// Vehicle spawning has its own catalog in vehicles.c.
 static const VanillaCheat kVanillaCheats[] = {
     // --- Instant Cheats (100% direct engine, work on EVERY save) ---
     {  1, VCHEAT_CAT_INSTANT,         VCHEAT_DIRECT_ACTION, 0xFF, VACT_HEAL_FULL,      0, 0, "Heal & Repair",    NULL },

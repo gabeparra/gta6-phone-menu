@@ -1,5 +1,6 @@
 #include "addons.h"
 #include "gta6_offsets.h"
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,67 @@ static const char *const kViPatchCfNames[VIPATCH_CF_COUNT] = {
     "Matrix"
 };
 
+static const char *const kPhysFatKeys[PHYS_FAT_TIER_COUNT] = {
+    "stock", "lean", "soft", "chubby", "heavy", "plus", "ultra"
+};
+static const char *const kPhysFatLabels[PHYS_FAT_TIER_COUNT] = {
+    "Stock", "Lean", "Soft", "Chubby", "Heavy", "Plus Max", "Ultra"
+};
+static const char *const kPhysMuscleKeys[PHYS_MUSCLE_TIER_COUNT] = {
+    "stock", "athletic", "bodybuilder", "hulk", "max"
+};
+static const char *const kPhysMuscleLabels[PHYS_MUSCLE_TIER_COUNT] = {
+    "Stock", "Athletic", "Bodybuilder", "Hulk", "Max"
+};
+static const char *const kPhysZoneLabels[PHYS_ZONE_COUNT] = {
+    "Chest", "Belly", "Hips & Butt", "Legs", "Arms", "Back & Neck"
+};
+
+static const PhysiqueSlider kPhysSliders[PHYS_SLIDER_COUNT] = {
+    // Zone 0: Chest (8)
+    {  0, 0, true,  "chest_fat",           "Chest Fat"        },
+    {  1, 0, false, "chest_muscle",        "Chest Muscle"     },
+    {  2, 0, true,  "breast_size",         "Breast Size"      },
+    {  3, 0, true,  "breast_height",       "Breast Height"    },
+    {  4, 0, true,  "breast_spacing",      "Breast Spacing"   },
+    {  5, 0, true,  "breast_round",        "Breast Round"     },
+    {  6, 0, true,  "cleavage",            "Cleavage"         },
+    {  7, 0, true,  "chest_height",        "Chest Height"     },
+    // Zone 1: Belly (5)
+    {  8, 1, true,  "belly_fat",           "Belly Fat"        },
+    {  9, 1, false, "belly_muscle",        "Belly Muscle"     },
+    { 10, 1, false, "belly_round",         "Belly Round"      },
+    { 11, 1, true,  "love_handles",        "Love Handles"     },
+    { 12, 1, false, "love_handles_muscle", "Waist Muscle"     },
+    // Zone 2: Hips & Butt (7)
+    { 13, 2, true,  "hip_fat",             "Hip Fat"          },
+    { 14, 2, false, "hip_muscle",          "Hip Muscle"       },
+    { 15, 2, false, "hip_width",           "Hip Width"        },
+    { 16, 2, true,  "hip_height",          "Hip Height"       },
+    { 17, 2, true,  "butt_fat",            "Butt Fat"         },
+    { 18, 2, false, "butt_muscle",         "Butt Muscle"      },
+    { 19, 2, false, "butt_size",           "Butt Size"        },
+    // Zone 3: Legs (4)
+    { 20, 3, true,  "thigh_fat",           "Thigh Fat"        },
+    { 21, 3, false, "thigh_muscle",        "Thigh Muscle"     },
+    { 22, 3, true,  "calf_fat",            "Calf Fat"         },
+    { 23, 3, false, "calf_muscle",         "Calf Muscle"      },
+    // Zone 4: Arms (8)
+    { 24, 4, true,  "shoulder_fat",        "Shoulder Fat"     },
+    { 25, 4, false, "shoulder_muscle",     "Shoulder Muscle"  },
+    { 26, 4, true,  "upper_arm_fat",       "Upper Arm Fat"    },
+    { 27, 4, false, "upper_arm_muscle",    "Upper Arm Muscle" },
+    { 28, 4, false, "biceps",              "Biceps"           },
+    { 29, 4, false, "triceps",             "Triceps"          },
+    { 30, 4, true,  "forearm_fat",         "Forearm Fat"      },
+    { 31, 4, false, "forearm_muscle",      "Forearm Muscle"   },
+    // Zone 5: Back & Neck (4)
+    { 32, 5, true,  "back_fat",            "Back Fat"         },
+    { 33, 5, false, "back_muscle",         "Back Muscle"      },
+    { 34, 5, true,  "neck_fat",            "Neck Fat"         },
+    { 35, 5, false, "neck_muscle",         "Neck Muscle"      },
+};
+
 void addons_init(AddonState *a)
 {
     if (!a)
@@ -35,13 +97,16 @@ void addons_init(AddonState *a)
     a->fly.thrust = 1.0f;
     a->fly.drag = 1.0f;
     snprintf(a->fly.phase, sizeof(a->fly.phase), "Off");
+    snprintf(a->phys.preset_mode, sizeof(a->phys.preset_mode), "stock");
+    snprintf(a->phys.muscle_tier, sizeof(a->phys.muscle_tier), "stock");
+    snprintf(a->phys.fat_tier, sizeof(a->phys.fat_tier), "stock");
     a->vip.fov_tp_pct = 100u;
     a->vip.freecam_speed = 5.0f;
 }
 
 bool addons_any_detected(const AddonState *a)
 {
-    return a && (a->fly.detected || a->vip.detected || a->ps5p.detected);
+    return a && (a->fly.detected || a->phys.detected || a->vip.detected || a->ps5p.detected);
 }
 
 const FlyingCarsPreset *addons_flying_preset(int idx)
@@ -77,13 +142,34 @@ static const char *find_json_key(const char *json, const char *key)
     return NULL;
 }
 
-static bool json_bool(const char *json, const char *key, bool def)
+static bool value_end(char c)
+{
+    return c == ',' || c == '}' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool json_object(const char *json)
+{
+    if (!json) return false;
+    json += strspn(json, " \t\r\n");
+    size_t n = strlen(json);
+    while (n && strchr(" \t\r\n", json[n-1])) --n;
+    return n >= 2 && *json == '{' && json[n-1] == '}';
+}
+
+static bool read_bool(const char *json, const char *key, bool *out)
 {
     const char *v = find_json_key(json, key);
-    if (!v) return def;
-    if (strncmp(v, "true", 4) == 0) return true;
-    if (strncmp(v, "false", 5) == 0) return false;
-    return def;
+    if (!v) return false;
+    if (!strncmp(v, "true", 4) && value_end(v[4])) *out = true;
+    else if (!strncmp(v, "false", 5) && value_end(v[5])) *out = false;
+    else return false;
+    return true;
+}
+
+static bool json_bool(const char *json, const char *key, bool def)
+{
+    bool value;
+    return read_bool(json, key, &value) ? value : def;
 }
 
 static float json_float(const char *json, const char *key, float def)
@@ -92,50 +178,53 @@ static float json_float(const char *json, const char *key, float def)
     if (!v) return def;
     char *end = NULL;
     float r = strtof(v, &end);
-    return (end && end != v) ? r : def;
+    return end != v && value_end(*end) && r >= -FLT_MAX && r <= FLT_MAX ? r : def;
 }
 
 static uint32_t json_u32(const char *json, const char *key, uint32_t def)
 {
     const char *v = find_json_key(json, key);
-    if (!v) return def;
+    if (!v || *v < '0' || *v > '9') return def;
     char *end = NULL;
-    unsigned long r = strtoul(v, &end, 10);
-    return (end && end != v) ? (uint32_t)r : def;
+    unsigned long long r = strtoull(v, &end, 10);
+    return value_end(*end) && r <= UINT32_MAX ? (uint32_t)r : def;
 }
 
 static void json_str(const char *json, const char *key, char *dst, size_t cap, const char *def)
 {
+    // These tokens also appear in Scaleform markup and /status JSON.
     const char *v = find_json_key(json, key);
-    if (!v || *v != '"') {
-        if (cap > 0) {
-            strncpy(dst, def, cap - 1);
-            dst[cap - 1] = '\0';
+    if (v && *v++ == '"') {
+        size_t n = strspn(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_. ");
+        if (n && n < cap && v[n] == '"' && value_end(v[n+1])) {
+            memcpy(dst, v, n);
+            dst[n] = '\0';
+            return;
         }
-        return;
     }
-    v++;
-    size_t i = 0;
-    while (v[i] && v[i] != '"' && i + 1 < cap) {
-        dst[i] = v[i];
-        i++;
-    }
-    dst[i] = '\0';
+    snprintf(dst, cap, "%s", def);
 }
 
 bool addons_parse_flying_cars_json(const char *json, FlyingCarsAddon *out)
 {
-    if (!json || !out)
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!json_object(json)) return false;
+    char source[24];
+    json_str(json, "source", source, sizeof(source), "");
+    if (strcmp(source, "gta6-ps5") || !read_bool(json, "enabled", &out->enabled))
         return false;
-    // Verify it is actually gta6-flying-cars.elf's /status response
-    if (!find_json_key(json, "lift") || !find_json_key(json, "thrust") || !find_json_key(json, "enabled"))
+    out->lift = json_float(json, "lift", 0.0f);
+    out->thrust = json_float(json, "thrust", 0.0f);
+    out->drag = json_float(json, "drag", 0.0f);
+    if (out->lift < 0.25f || out->lift > 2.0f || out->thrust < 0.25f ||
+        out->thrust > 2.0f || out->drag < 0.25f || out->drag > 2.0f)
         return false;
 
     out->detected = true;
     out->attached = json_bool(json, "attached", true);
     out->in_gameplay = json_bool(json, "in_gameplay", false);
     out->in_vehicle = json_bool(json, "in_vehicle", false);
-    out->enabled = json_bool(json, "enabled", false);
     out->on_wheels = json_bool(json, "on_wheels", true);
     out->cruise_active = json_bool(json, "cruise", false);
     out->soft_landing = json_bool(json, "soft_landing", false);
@@ -143,11 +232,124 @@ bool addons_parse_flying_cars_json(const char *json, FlyingCarsAddon *out)
     out->npc_floating_count = json_u32(json, "npc_floating_count", 0u);
     out->speed_mps = json_float(json, "forward_mps", 0.0f);
     out->altitude_m = json_float(json, "altitude_m", 0.0f);
-    out->lift = json_float(json, "lift", 1.0f);
-    out->thrust = json_float(json, "thrust", 1.0f);
-    out->drag = json_float(json, "drag", 1.0f);
     json_str(json, "phase", out->phase, sizeof(out->phase), out->enabled ? "Armed" : "Off");
     return true;
+}
+
+bool addons_parse_physique_json(const char *json, PhysiqueAddon *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->preset_mode, sizeof(out->preset_mode), "stock");
+    snprintf(out->muscle_tier, sizeof(out->muscle_tier), "stock");
+    snprintf(out->fat_tier, sizeof(out->fat_tier), "stock");
+    if (!json_object(json))
+        return false;
+
+    char mod[32] = "";
+    json_str(json, "mod", mod, sizeof(mod), "");
+    if (strcmp(mod, "gta6-physique") != 0)
+        return false;
+
+    out->attached = json_bool(json, "attached", false);
+    out->heap_scanned = json_bool(json, "heap_scanned", false);
+    out->verified_clusters = json_u32(json, "heap_verified_clusters", 0u);
+    out->float_slots = find_json_key(json, "body_float_count")
+                           ? json_u32(json, "body_float_count", 0u)
+                           : json_u32(json, "muscle_float_count", 0u);
+    out->modified_entries = json_u32(json, "modified_entries", 0u);
+    json_str(json, "preset_mode", out->preset_mode, sizeof(out->preset_mode), "stock");
+    json_str(json, "active_tier", out->muscle_tier, sizeof(out->muscle_tier), "stock");
+    json_str(json, "fat_tier", out->fat_tier, sizeof(out->fat_tier), "stock");
+
+    const char *bobj = find_json_key(json, "body");
+    if (bobj && *bobj == '{') {
+        const char *bend = strchr(bobj, '}');
+        if (!bend || !strchr(bend + 1, '}')) return false;
+        for (int i = 0; i < PHYS_SLIDER_COUNT; ++i) {
+            const char *v = find_json_key(bobj, kPhysSliders[i].key);
+            if (!v || v > bend)
+                continue;
+            if (!strncmp(v, "null", 4) && value_end(v[4]))
+                continue;
+            char *end = NULL;
+            float f = strtof(v, &end);
+            float lo = kPhysSliders[i].is_signed ? -5.0f : 0.0f;
+            if (end == v || !value_end(*end) || !(f >= lo && f <= 5.0f))
+                return false;
+            out->body_set[i] = true;
+            out->body_cur[i] = f;
+        }
+    }
+    out->detected = true;
+    return true;
+}
+
+bool addons_physique_write_ok(const char *json)
+{
+    return json_object(json) && json_u32(json, "failed", UINT32_MAX) == 0;
+}
+
+bool addons_poll_expired(unsigned *misses, bool success)
+{
+    if (success) *misses = 0;
+    else if (*misses < 3) ++*misses;
+    return *misses >= 3;
+}
+
+const char *addons_phys_fat_tier_key(int idx)
+{
+    return (idx >= 0 && idx < PHYS_FAT_TIER_COUNT) ? kPhysFatKeys[idx] : "stock";
+}
+
+const char *addons_phys_fat_tier_label(int idx)
+{
+    return (idx >= 0 && idx < PHYS_FAT_TIER_COUNT) ? kPhysFatLabels[idx] : "Stock";
+}
+
+const char *addons_phys_muscle_tier_key(int idx)
+{
+    return (idx >= 0 && idx < PHYS_MUSCLE_TIER_COUNT) ? kPhysMuscleKeys[idx] : "stock";
+}
+
+const char *addons_phys_muscle_tier_label(int idx)
+{
+    return (idx >= 0 && idx < PHYS_MUSCLE_TIER_COUNT) ? kPhysMuscleLabels[idx] : "Stock";
+}
+
+const char *addons_phys_zone_label(int zone)
+{
+    return (zone >= 0 && zone < PHYS_ZONE_COUNT) ? kPhysZoneLabels[zone] : "Body";
+}
+
+int addons_phys_zone_count(int zone)
+{
+    int n = 0;
+    for (int i = 0; i < PHYS_SLIDER_COUNT; ++i)
+        if ((int)kPhysSliders[i].zone == zone)
+            n++;
+    return n;
+}
+
+const PhysiqueSlider *addons_phys_zone_slider(int zone, int row)
+{
+    if (row < 0)
+        return NULL;
+    int seen = 0;
+    for (int i = 0; i < PHYS_SLIDER_COUNT; ++i) {
+        if ((int)kPhysSliders[i].zone == zone) {
+            if (seen == row)
+                return &kPhysSliders[i];
+            seen++;
+        }
+    }
+    return NULL;
+}
+
+const PhysiqueSlider *addons_phys_slider_by_idx(int idx)
+{
+    return (idx >= 0 && idx < PHYS_SLIDER_COUNT) ? &kPhysSliders[idx] : NULL;
 }
 
 int addons_hub_list(const AddonState *a, AddonHubItem out[4])
@@ -156,6 +358,7 @@ int addons_hub_list(const AddonState *a, AddonHubItem out[4])
         return 0;
     int n = 0;
     if (a->fly.detected)  out[n++] = ADDON_HUB_FLYING_CARS;
+    if (a->phys.detected) out[n++] = ADDON_HUB_PHYSIQUE;
     if (a->vip.detected)  out[n++] = ADDON_HUB_VIPATCH;
     if (a->ps5p.detected) out[n++] = ADDON_HUB_PS5_PATCHES;
     return n;
@@ -266,7 +469,15 @@ bool addons_vipatch_item_is_info(const ViPatchAddon *v, ViPatchItemId it)
     case VIP_ITEM_HIDDEN_SETTINGS:
         return true;
     case VIP_ITEM_ULTRAWIDE:
-        // v1.6 bakes the aspect into its cave at game start; only the v1.9+ row switches it live.
+    case VIP_ITEM_GYRO:
+    case VIP_ITEM_NO_VIGNETTE:
+    case VIP_ITEM_NO_DARK_EDGES:
+    case VIP_ITEM_NO_LENS_FLARE:
+    case VIP_ITEM_NO_BLOOM:
+    case VIP_ITEM_NO_CAM_SHAKE:
+    case VIP_ITEM_GORE_DEAD:
+    case VIP_ITEM_UNCENSORED:
+        // These are boot settings until the patch supplies a live row.
         return !v || !v->has_owntog;
     default:
         return false;
@@ -310,7 +521,7 @@ void addons_probe_vipatch(AddonReadFn rd, void *ctx, uint64_t eboot_base, ViPatc
     // VI-Patch v1.9+ live OWNTOG menu rows in RW BSS
     if (sig_u32(rd, ctx, VIPATCH_RVA_OWNTOG_TITLE_0, 0u) == UINT32_C(0x8B8B0024))
         out->has_owntog = true;
-    if (sig_u32(rd, ctx, VIPATCH_RVA_OWNTOG_TITLE_15, 0u) == UINT32_C(0x24619EA2))
+    if (out->has_owntog && sig_u32(rd, ctx, VIPATCH_RVA_OWNTOG_TITLE_15, 0u) == UINT32_C(0x24619EA2))
         out->has_owntog_cf = true;
     if (out->has_owntog && sig_u32(rd, ctx, VIPATCH_RVA_OWNTOG_TITLE_22, 0u) != 0u)
         out->has_owntog_dism = true;
@@ -430,6 +641,10 @@ void addons_probe_vipatch(AddonReadFn rd, void *ctx, uint64_t eboot_base, ViPatc
 
     if (out->has_owntog) {
         inst |= VIPF_HIDDEN_SETTINGS; // the live rows only exist inside the unlocked settings page
+        // Installed signatures can remain after the live setting is turned off.
+        act &= ~(VIPF_NO_VIGNETTE | VIPF_NO_DARK_EDGES | VIPF_NO_DOF | VIPF_NO_LENS_FLARE |
+                 VIPF_NO_MOTION_BLUR | VIPF_NO_BLOOM | VIPF_NO_CAM_SHAKE | VIPF_GYRO |
+                 VIPF_GORE_DEAD | VIPF_UNCENSORED);
         act |= VIPF_HIDDEN_SETTINGS;
         if (sig_u32(rd, ctx, VIPATCH_RVA_OWNTOG_VAL_NO_VIG, 0u) & 0xFFu)    act |= VIPF_NO_VIGNETTE;
         if (sig_u32(rd, ctx, VIPATCH_RVA_OWNTOG_VAL_NO_DARK, 0u) & 0xFFu)   act |= VIPF_NO_DARK_EDGES;

@@ -1,108 +1,184 @@
-# GTA VI In-Game Phone Mod Menu (PS5)
+# GTA VI Phone Menu
 
-Standalone in-game smartphone mod menu payload for **Grand Theft Auto VI** (`PPSA38500`, `01.002.001`) on jailbroken PS5 and PS5 Pro consoles.
+Open the phone in **GTA VI** and pick **Cheats** where News used to be. Spawn a vehicle, change the season, tune the colors or adjust both characters' stats without leaving the game. The menu uses the phone's own Scaleform interface and works on its own.
 
-Replaces the stock **News** app tile (`A09`) on the in-game phone with a native-styled **Cheats** app rendered directly inside GTA VI's own Scaleform phone movie. All other stock apps stay untouched, save protection and cheat unlocks are opt-in toggles right inside the **Settings** menu, and optional companion mods are auto-detected when running alongside it.
+**PS5 and PS5 Pro · Offline story mode only · `PPSA38500` · `01.002.001`**
+
+This is a free, unofficial mod. You'll need a jailbroken console with a payload loader.
+
+> **Known issues**
+>
+> I'm still working through bugs. Some buttons may not respond the way you'd expect. If that happens, [open a bug report](https://github.com/gabeparra/gta6-phone-menu/issues/new?template=bug_report.md) with the menu path, what you pressed and what happened. You can also [check existing issues](https://github.com/gabeparra/gta6-phone-menu/issues) or [join Discussions](https://github.com/gabeparra/gta6-phone-menu/discussions) for questions and ideas.
+
+**The spawner includes [251 vehicles in 14 categories](#vehicle-spawner).** Send one ELF and open Vehicles. The menu picks up Flying Cars, Physique and compatible patch mods automatically.
 
 <p align="center">
-  <img src="docs/phone-home-preview.png" alt="GTA VI in-game phone home screen showing the Cheats wand app icon" width="320" />
+  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" width="31%" alt="The Cheats wand selected on the phone home screen"></a>
+  <a href="docs/screenshots/cheats.png"><img src="docs/screenshots/cheats.png" width="31%" alt="Cheats with Add-Ons first and 251 vehicles"></a>
+  <a href="docs/screenshots/player.png"><img src="docs/screenshots/player.png" width="31%" alt="Max Muscle &amp; Stamina in Player &amp; Wanted"></a>
 </p>
 
-## Controls (In-Game Phone)
+<p align="center">
+  <a href="https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.2"><b>Download v0.2 (prerelease)</b></a> ·
+  <a href="docs/gallery.md"><b>See all 50 screenshots</b></a> ·
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#build-from-source"><b>Build from source</b></a>
+</p>
 
-| Control | Action |
-|---|---|
-| **D-Pad Up** | Pull out the in-game smartphone |
-| **Navigate to `Cheats` + `Cross`** | Open the mod menu |
-| **`D-Pad Up / Down`** | Scroll rows (hold to repeat) |
-| **`Cross`** | Open submenu, trigger cheat, spawn vehicle, or toggle option |
-| **`D-Pad Left / Right`** | Adjust sliders and presets (color filter strength, flight tuning, FOV, etc.) |
-| **`Circle`** | Go back one submenu, or close the app back to the phone home screen |
+## Looking for Testers
 
-## Features
+I'm looking for people who can help test two things.
 
-- **Native In-Game Phone Integration**
-  - Renders inside GTA VI's Scaleform phone movie (`robin_pro_regular` / `robin_pro_bold`), matching stock app styling, spacing, and bottom pill label.
-  - Custom vector magic-wand tile icon on the phone home screen (Vice coral when idle, emerald green when a direct toggle or Flying Cars is active).
-  - Native PS5 toast notifications when cheats, vehicles, seasons, filters, or add-on toggles fire.
+- **Xbox Series X|S** if you'd like to help with the Xbox version. The current build only runs on PS5.
+- **Other PS5 builds** if you have a different title ID, region, game update or firmware and loader combination. My reference build is `PPSA38500` on `01.002.001`.
 
-- **Opt-In Settings (Both Default `Off`)**
-  - **`AutoSave Guard`**: clears GTA VI's cheat-used save-disable flags only when toggled `On` in `Settings` (leaves stock save behavior completely untouched while `Off`).
-  - **`Unlock All Cheats`**: reversible in-RAM unlock toggle for the 61 vanilla cheat codes when toggled `On` in `Settings` (restores original unlock bytes when toggled back `Off`).
+[Open a GitHub Issue](https://github.com/gabeparra/gta6-phone-menu/issues/new?template=compatibility.md) with your **console model, title ID and region, game update, firmware and payload loader** if applicable. If you've already tested a matching build, tell me what worked, where it stopped and which other mods were running. A screenshot or a few lines from `/data/gta6-phone-menu/payload.log` help too. Remove personal details before posting.
 
-- **254 Spawnable Vehicles Across 11 Sub-Categories**
-  - `Vehicle Actions` (`Repair Vehicle`, `Vehicle God Mode`, `Inf. Nitrous`)
-  - `Super & Hyper`, `Sports & Tuners`, `Muscle`, `Classics & Sedans`, `SUVs & Pickups`, `Off-Road & Buggies`, `Motorcycles & Bikes`, `Aircraft & Helis`, `Boats & Airboats`, `Emergency & Military`, `Vans & Utility`
-  - Streams models on GTA VI's main thread and settles spawned vehicles cleanly onto their wheels.
+If you're volunteering, your setup is enough. Please wait for a build that matches it.
 
-- **Cheats, World, Seasons & Built-In Color Filters**
-  - **Instant Cheats**: `Heal + Repair`, `God Mode`, `No Fall Damage`, `Clear Wanted`, `Raise Wanted`, `Max Cash`, `Max Ammo`, `Fast Run`, `Super Jump`
-  - **Player & Wanted** and **Weapons & Chaos**: direct engine actions + native cheat codes
-  - **World & Filters**:
-    - `Time & Weather` (`Noon`, `Sunset`, `Midnight`, `+2 Hours`, `Freeze Time`, `Unlock Weather`, weather presets)
-    - `Seasons` (`Winter`, `Spring`, `Summer`, `Autumn`): direct XO-safe engine switch, works on any save
-    - `Color Filters`: 7 built-in GTA VI timecycle filters (`Vice Neon`, `Miami Pink`, `Golden Hour`, `Synthwave`, `Noir`, `Old Film`, `Night Vision`) with adjustable `10%` to `100%` strength
-    - `Vanilla Filters`: all 16 vanilla cheat screen filters
-  - *Note:* Direct engine cheats, all 254 vehicles, direct `Seasons`, `Time & Weather`, and built-in `Color Filters` work on any save without unlocking cheats. Stock pad-sequence vanilla codes (such as `Vanilla Filters`) still follow GTA VI's save cheat-unlock state unless cheats are unlocked.
+## Quick start
 
-- **Optional Auto-Detected Add-Ons (Zero Hard Dependencies)**
-  None of the add-ons below are required; their submenus appear automatically only when detected. Detected mods lead the `Cheats` list (`Flying Cars`, then `Add-Ons` with the number of detected suites), so they are visible on the first screen without scrolling:
-  - **[gta6-flying-cars](https://github.com/gabeparra/gta6-flying-cars)** (auto-detected over loopback `127.0.0.1:9136`): adds a top-level **Flying Cars** hub with `Flight Controls`, `Flight Tuning`, `Flight Presets`, and live flight telemetry.
-  - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** (`v1.6` and `v1.9+` `OWNTOG` live rows): adds `Add-Ons -> VI-Patch` with submenus for `Camera & Controls` (First Person, Freecam + speed, No Clothing, Third/First-Person FOV, Gyro Aim), `Visuals & Display` (Vignette, Dark Edges, DoF, Motion Blur, Bloom, Lens Flare, Camera Shake, Ultrawide, Frame Rate, Resolution, PS5 Pro Preset), `Gore & World` (Gore Dead Bodies, Dismemberment %, Uncensored, Weather Fix, Skip Intro Logos, Close Game Fix, Hidden Settings), and `Color Filter` (12 presets + strength). Payload `v1.6` applies its patches when the game starts, so on `v1.6` most rows show the installed state (edit `/data/vi-patch/vipatch.txt` to change them); First Person (`R3 + Right`), No Clothing (`R3 + Down`) and the third-person FOV slider still work live.
-  - **[gta-vi-ps5-patches](https://github.com/Eizovoid/gta-vi-ps5-patches)**: adds `Add-Ons -> GTA VI Patches` (`In-Game FPS Counter` live toggle, `All Weapons (Wheel+Trunk)`, `Never Die`, `Story Missions with Cheats`, `Close Game Fix`, `FPS Preset`) and automatically relabels `Hauner's Hat` in `Weapons & Chaos` when the All Weapons patch is active. The frame-rate setter and the Close Game fix are byte-identical in VI-Patch, so when VI-Patch is detected those two rows are listed once on the VI-Patch pages.
+Use a copy of GTA VI you own and stay offline. Don't use the menu in multiplayer. Unauthorized software can violate [PlayStation's terms](https://www.playstation.com/en-us/legal/ps5-ssla/) and put your access to online services at risk. The menu comes without a warranty.
 
-## Quick Start (Prebuilt Release)
+1. Check your title ID and game update against the build above. Make a separate manual save before trying cheats or changing stats.
+2. Download `gta6-phone-menu.elf` from the [v0.2 prerelease](https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.2) or [build it yourself](#build-from-source). Send the ELF to your PS5's payload loader before or after launching GTA VI. For a loader on port `9021`, set `PS5_IP` to your console's address and run the following from the folder where you saved the ELF.
 
-1. Download `gta6-phone-menu.elf` from the [Releases](https://github.com/gabeparra/gta6-phone-menu/releases) page.
-2. Send it to your PS5 payload loader (default port `9021`, before or after launching GTA VI):
    ```sh
-   nc -w 3 <PS5_IP> 9021 < gta6-phone-menu.elf
+   nc -w 3 "$PS5_IP" 9021 < gta6-phone-menu.elf
    ```
-3. Return to GTA VI (a PS5 notification confirms attach), press **D-Pad Up** to open the phone, and open the **Cheats** app (wand icon in the News slot).
 
-## Architecture & Coexistence
+3. Load story mode and wait for the attachment notification. Press **D-pad Up**, select the **wand** in the News slot and press **Cross**. The rest of the phone works as usual.
 
-- **XO-Safe Code Caves**: `build/game_cave.elf` (`4,259 B`) and `build/boot_cave.elf` (`142 B`) are verified at build time by `scripts/bin2header.py` to have **0 RIP-relative data reads** and **0 ELF relocations**.
-- **Two-Tier Cave Allocator**: uses free `.text` slack when available, or automatically falls back to a one-shot 142-byte `mmap` bootstrap stub (`boot_cave`) to allocate a private 32 KiB RWX+RW block with zero permanent `.text`/`.bss` footprint, preventing collisions with `VI-Patch` or other eboot patches.
-- **Order-Independent GOT Chaining**: shares a 16-byte `CaveBlobHeader` + 48-byte `CaveCommonHdr` protocol with [gta6-flying-cars](https://github.com/gabeparra/gta6-flying-cars) so both payloads can be launched, hot-reloaded, or shut down in any order.
+### Controls
 
-## Build From Source
+| Button | Inside Cheats |
+| --- | --- |
+| Up / Down | Move one row. Hold to scroll faster on long lists. |
+| Left / Right | Jump five rows in long vehicle and cheat lists, or adjust the selected slider or switch. |
+| Cross | Open a section, run an action or change a setting. |
+| Circle | Cancel a pending stat change, go back one page or return to the phone. |
 
-Requires `clang`, `python3`, and [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50) (`v0.50` is downloaded automatically into `.toolchain/` with SHA-256 verification, or pass `PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk`).
+A number and **>** tell you how much is inside a section. A small green light by the name means it's active. Red means it's off or at stock settings. Switches show **On** or **Off**. The instructions at the bottom change with your selection.
+
+## What's on the phone
+
+| Menu | What you can do |
+| --- | --- |
+| **Instant Cheats** | Heal and repair, toggle God Mode, prevent fall damage, raise or lower your wanted level, change the weather or pause time. |
+| **Vehicles** | Browse [all 14 categories](docs/gallery.md#vehicles) and spawn a model. Open Vehicle Actions for repairs, Vehicle God Mode and infinite nitrous. |
+| **Player & Wanted** | Set Max Muscle & Stamina, adjust your wanted level, add cash, get armor or pick up a parachute. |
+| **Weapons & Chaos** | Find the game's ammo, weapon and chaos cheats in one place. |
+| **World & Filters** | Set the time, cycle weather, switch between four seasons or use one of 16 vanilla screen filters. Seven built-in color filters have adjustable strength from 10% to 100%. |
+| **Settings** | Choose whether to enable AutoSave Guard or Unlock All Cheats. Both start off. |
+
+### Stats and saves
+
+**Player & Wanted → Max Muscle & Stamina** works without any add-ons. Press Cross once to review it, then again within five seconds to apply it. Circle cancels. It maxes muscle, strength, cardio, stamina and melee stamina for **both Jason and Lucia**. It also **sets both characters' weight to Low**. Health and Focus stay as they are. Save afterward if you want to keep the changes.
+
+**AutoSave Guard** clears the game's cheat-related save lock while it's enabled. That can let changes reach your save. Keep a separate save you can go back to.
+
+**Unlock All Cheats** temporarily unlocks the game's cheat codes in memory. Turning it off or shutting the menu down cleanly restores the unlock bits the menu changed. Codes sent as button sequences still depend on your game's unlocks when this is off. Instant Cheats, vehicle spawning, seasons and built-in color filters work independently.
+
+## Vehicle spawner
+
+Open **Cheats → Vehicles**. Choose a category, then press **Cross** on a model to spawn it. **Left** and **Right** jump five rows at a time. Use an open area for aircraft and head to the water for boats. Vehicle Actions stays at the top.
+
+<p align="center">
+  <a href="docs/screenshots/vehicles.png"><img src="docs/screenshots/vehicles.png" width="31%" alt="Vehicle Actions and the first four categories"></a>
+  <a href="docs/screenshots/watercraft.png"><img src="docs/screenshots/watercraft.png" width="31%" alt="Airgator selected in Watercraft"></a>
+  <a href="docs/screenshots/planes.png"><img src="docs/screenshots/planes.png" width="31%" alt="216C Streamer selected in Planes"></a>
+</p>
+
+| Rows 1 to 5 | Rows 6 to 10 | Rows 11 to 15 |
+| --- | --- | --- |
+| Vehicle Actions · 3 | SUVs · 19 | Work & Freight · 25 |
+| City Cars · 32 | Pickups · 23 | Emergency · 4 |
+| Coupes · 14 | Off-Road & ATVs · 8 | Watercraft · 29 |
+| Sports & Super · 18 | Two Wheels · 26 | Helicopters · 10 |
+| Muscle & Retro · 15 | Vans & Buses · 17 | Planes · 11 |
+
+I built this list from the vehicle records in my own copy of GTA VI on PS5. Every included model key resolves in update `01.002.001`. I haven't tried spawning all 251 in gameplay. [How I checked the vehicle data](NOTICES.md#vehicle-data)
+
+The numeric IDs for HTTP commands changed in v0.2. [Find a model and its new ID](docs/vehicles.md) or [browse the categories in the gallery](docs/gallery.md#vehicles).
+
+## Optional add-ons
+
+When the menu detects a companion, **Add-Ons** appears at the top of Cheats. Open **Add-Ons → Flying Cars** for flight settings or pick another detected mod. Without add-ons, the list starts with Instant Cheats.
+
+- **[Flying Cars](https://github.com/gabeparra/gta6-flying-cars)** adds Flight Controls, Flight Tuning, four presets and a live speed and altitude readout. Cruise control needs an airborne vehicle.
+- **Physique** (`gta6-physique`) adds seven fat presets, five muscle presets, 36 body sliders in six groups, Jason's Buff Tag and a reset option. Load a save first. Change outfits in the wardrobe to see body changes. This is separate from the built-in stat option.
+- **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** shows the camera, display, world and filter settings available in your build. Most v1.6 settings are fixed at startup. Change those in `/data/vi-patch/vipatch.txt`. Versions with live settings expose more controls on the phone.
+- **[GTA VI PS5 Patches](https://github.com/Eizovoid/gta-vi-ps5-patches)** shows detected options such as the FPS counter, All Weapons, Never Die and story cheats. Frame rate and Close Game Fix appear only once when VI-Patch provides the same patches.
+
+<p align="center">
+  <a href="docs/screenshots/physique.png"><img src="docs/screenshots/physique.png" width="31%" alt="Physique with green status lights and counts of 7, 5 and 36"></a>
+  <a href="docs/screenshots/arms.png"><img src="docs/screenshots/arms.png" width="31%" alt="The first five Arms sliders with Shoulder Fat selected"></a>
+  <a href="docs/screenshots/flight-controls.png"><img src="docs/screenshots/flight-controls.png" width="31%" alt="Flight Controls with Flying Cars and Soft Landing enabled"></a>
+</p>
+
+[Browse the presets](docs/gallery.md#physique) · [See all 36 body sliders](docs/gallery.md#body-sliders) · [Explore Flying Cars](docs/gallery.md#flying-cars)
+
+## Build from source
+
+You'll need Make, a C11 compiler, Clang, LLVM tools, `readelf`, Python 3, curl, unzip and GNU tar. The reference build uses [ps5-payload-dev/sdk v0.50](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50). Set `PS5_PAYLOAD_SDK` to use your own installation. Otherwise the build looks in a sibling Flying Cars checkout first, then downloads and verifies the SDK ZIP.
 
 ```sh
-make test          # Run host unit tests (254 vehicles, 61 cheats, UI layout, add-ons, loopback HTTP)
-make ps5           # Build build/gta6-phone-menu.elf
-make inspect       # Verify 0 relocations in game_cave.elf and boot_cave.elf
+make test
+make ps5
+make inspect
+make source
 ```
 
-Diagnostic logs are written to `/data/gta6-phone-menu/payload.log` and `klog`.
+The output is `build/gta6-phone-menu.elf`. The host tests cover navigation and rendering, vehicle and cheat catalogs, companion detection, stat changes and HTTP. The build checks the two embedded code sections for relocations and RIP-relative data reads. `make inspect` verifies the embedded MIT and GPLv3 licenses and the notices against the files in this repository.
 
-## HTTP Control & Diagnostics (Port `9137`)
+### Corresponding Source
 
-| Endpoint | Description |
-|---|---|
-| `GET /status` | Attachment, phone state, direct toggles, Save Guard count, detected add-ons with their feature bit masks (`vipatch_mask`, `vipatch_active_mask`, `ps5_patches_mask`; bits are `VIPF_*` / `PS5PF_*` in `src/addons.h`) |
-| `GET /phone` | Current page, stack depth, selection, Scaleform telemetry |
-| `GET /ui` | Live GTA VI Scaleform movie dump |
-| `GET /log` | Recent daemon log ring buffer |
-| `PUT /phone/open/{0\|1}` | Open or close the in-game Cheats phone app |
-| `PUT /phone/cheat/<id>` | Trigger cheat ID |
-| `PUT /phone/vehicle/<id>` | Spawn vehicle ID (`1..254`) |
-| `PUT /phone/saveguard/{0\|1}` | Toggle opt-in AutoSave Guard |
-| `PUT /phone/cheatunlock/{0\|1}` | Toggle opt-in reversible Cheat State Unlock |
-| `PUT /shutdown` | Cleanly detach hooks, restore Scaleform UI, and exit |
+`make source` creates `build/gta6-phone-menu-source.tar.gz` with the menu code, tests, build scripts, licenses and [SDK source at the v0.50 commit](https://github.com/ps5-payload-dev/sdk/archive/4122b714c7e7a9449d403812b9d640bf7a55af3f.tar.gz). Keep that archive alongside the matching ELF. You can [build the runtime from the included source](NOTICES.md#corresponding-source). If you change the SDK, include the exact sources you used.
 
-## Credits & Attribution
+- SDK ZIP SHA-256 `2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2`
+- SDK source archive SHA-256 `8c89615413d5d39624d8474c3dc414c45158a95e32107599163a2c71c4e280b4`
 
-- Toolchain: [ps5-payload-dev/sdk v0.50](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50)
-- Home-screen app icon: `wand-sparkles` from [Lucide Icons](https://lucide.dev) ([ISC License](https://lucide.dev/license)), redrawn as filled vector polygons
-- `PPSA38500 01.002.001` offsets, vehicle model hashes, and patch integrations cross-referenced from open-source PS5 GTA VI research:
-  - [ZiZc3/VI-Patch](https://github.com/ZiZc3/VI-Patch): `phys_rw` patterns, timecycle color filter globals, and VI-Patch live menu integration
-  - [Eizovoid/gta-vi-ps5-patches](https://github.com/Eizovoid/gta-vi-ps5-patches): save-disable global and PS5 Patches integration
-  - [voidgrain/vice-suite](https://github.com/voidgrain/vice-suite) (`CC BY-NC-SA 4.0`) & [XeMo/basic-menu-src](https://github.com/insertwhatever/basic-menu-src): 254 vehicle model hashes/categories and direct engine/world/season RVAs
-  - `OpenLeonidaLoader`: Scaleform UI movie registry and `OnAcquire` hook offsets
+To read the embedded terms, run `readelf -p .license -p .gpl3 -p .notices build/gta6-phone-menu.elf`.
 
-## License
+<details>
+<summary><strong>HTTP controls and diagnostics</strong></summary>
 
-Source code in this repository is released under the [MIT License](LICENSE). Third-party game research and offset references retain their respective attributions above.
+The menu listens on **TCP 9137** without authentication. Keep it on a trusted local network. Anyone who can reach the port can send commands. Logs also go to `/data/gta6-phone-menu/payload.log` and `klog`.
+
+| Request | Result |
+| --- | --- |
+| `GET /status` | Version, attachment, gameplay, toggles, save settings, add-ons, `vehicle_count` and `vehicle_categories` |
+| `GET /phone` | Page, selection, active jobs and Scaleform counters |
+| `GET /ui` | Active Scaleform movies |
+| `GET /log` | Recent menu log |
+| `GET /stats` | Read-only stats for Jason and Lucia |
+| `POST /stats/max` | Applies the stat change immediately to both characters, including Low weight. Check `ok`, `error`, `counts`, `before` and `after` in the response. |
+| `PUT /phone/open/{0,1}` | Close or open Cheats. Opening requires the phone home screen. |
+| `PUT /phone/cheat/<id>` | Queue a [cheat](src/vanilla_cheats.c) from 1 to 61. Button sequences require the phone to be open. |
+| `PUT /phone/vehicle/<id>` | Queue a [vehicle](docs/vehicles.md) by its new menu ID from 1 to 251. Out-of-range IDs return 400. |
+| `PUT /phone/saveguard/{0,1}` | Turn AutoSave Guard off or on |
+| `PUT /phone/cheatunlock/{0,1}` | Restore or unlock cheat codes |
+| `PUT /phone/font/<id>` | Set the menu font from 0 to 40. The default is 14. |
+| `PUT /shutdown` | Detach the phone menu and exit |
+
+The braces mean choose one value, for example `/phone/open/1`. Invalid command values return 400. A busy or unavailable phone command returns 409. A queued command can still fail in the game. Check the log for the result.
+
+Flying Cars and Physique use loopback ports `9136` and `9138`. Patch masks are defined in [addons.h](src/addons.h). Local Co-op runs separately and has no controls in the phone menu.
+
+</details>
+
+## Credits and license
+
+This project isn't affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Sony Interactive Entertainment or Microsoft. Game artwork and trademarks belong to their respective owners.
+
+Thanks to the people who shared their PS5 research, tools and mods. Their work made this possible.
+
+- [voidgrain/vice-suite](https://github.com/voidgrain/vice-suite) and [XeMo/basic-menu-src](https://github.com/insertwhatever/basic-menu-src) helped me understand the engine, game function offsets and vehicle spawning. The phone's [vehicle data and categories](NOTICES.md#vehicle-data) were built separately.
+- [ZiZc3/VI-Patch](https://github.com/ZiZc3/VI-Patch) shared memory access patterns, color filter locations and research on live settings.
+- [Eizovoid/gta-vi-ps5-patches](https://github.com/Eizovoid/gta-vi-ps5-patches) helped locate the save lock and made the patch integration possible.
+- OpenLeonidaLoader documented the Scaleform movie registry and `OnAcquire` offsets behind the phone integration.
+- [ps5-payload-dev/sdk v0.50](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50) provides the PS5 toolchain, runtime and console APIs.
+- [ragetools/vi-natives](https://github.com/ragetools/vi-natives) and [rage.tools](https://github.com/ragetools/rage.tools) helped identify game functions and check model spellings against the PS5 hashes.
+- [Lucide](https://lucide.dev) made the [ISC-licensed](https://lucide.dev/license) `wand-sparkles` icon. I redrew it as filled polygons for the phone.
+
+My original C sources and headers are available under the [MIT license](LICENSE). The ELF statically links the SDK v0.50 runtime (`crt1.o`), licensed under GPL version 3 or later. The combined program is distributed under [GPLv3](COPYING.GPLv3) with its Corresponding Source. The wand uses the ISC license. See [Notices](NOTICES.md) for details.

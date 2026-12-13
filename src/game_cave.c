@@ -448,7 +448,7 @@ void OnAcquireHook(intptr_t object)
     UiCtx ctx = {s, u, movie, 0u};
 
     uint32_t gen = u->phone_gen;
-    if (u->bound_gen != gen || u->bound_obj != (uint64_t)object) {
+    if (u->bound_gen != gen || u->bound_obj != (uint64_t)object || !u->root_ok) {
         u->bound_gen = gen;
         u->bound_obj = (uint64_t)object;
         u->root_ok = 0u;
@@ -541,6 +541,11 @@ void OnAcquireHook(intptr_t object)
             ui_set_val(&ctx, UI_STR_VISIBLE + b, 2u, bflags[b] ? 1u : 0u);
         ui_set_val(&ctx, UI_STR_HTMLTEXT, 6u, (uint64_t)(uintptr_t)sl->html);
     }
+
+    // The opaque app canvas is itself a TextField. Bring the existing vector
+    // Shape above newly created fields so section lights remain visible.
+    if (cnt > 1u && u->circle_count && u->vals[UI_VAL_SHAPE].value)
+        ui_invoke(&ctx, root_obj, UI_STR_ADDCHILD, &u->vals[UI_VAL_SHAPE], 1);
 
     u->applied_seq = req;
     u->render_count = u->render_count + 1u;

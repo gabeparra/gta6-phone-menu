@@ -7,10 +7,12 @@
 
 // Optional external mod & patch integrations (auto-detected at runtime; ZERO hard dependency!).
 //   1. gta6-flying-cars            -> loopback HTTP 127.0.0.1:9136
-//   2. ZiZc3/VI-Patch              -> eboot.bin & RW BSS signature/row detection
-//   3. Eizovoid/gta-vi-ps5-patches -> eboot.bin & RW state signature detection
+//   2. gta6-physique               -> loopback HTTP 127.0.0.1:9138
+//   3. ZiZc3/VI-Patch              -> eboot.bin & RW BSS signature/row detection
+//   4. Eizovoid/gta-vi-ps5-patches -> eboot.bin & RW state signature detection
 
 #define FLYING_CARS_HTTP_PORT 9136
+#define PHYSIQUE_HTTP_PORT    9138
 
 // --- 1. Flying Cars Optional Add-On ---
 enum { FLY_PRESET_COUNT = 4 };
@@ -118,9 +120,40 @@ typedef struct {
     bool fps_counter_visible;
 } Ps5PatchesAddon;
 
+// --- 1b. Physique / Body Shape Optional Add-On (127.0.0.1:9138) ---
+enum {
+    PHYS_FAT_TIER_COUNT    = 7, // Stock, Lean, Soft, Chubby, Heavy, Plus Max, Ultra
+    PHYS_MUSCLE_TIER_COUNT = 5, // Stock, Athletic, Bodybuilder, Hulk, Max
+    PHYS_ZONE_COUNT        = 6, // Chest, Belly, Hips & Butt, Legs, Arms, Back & Neck
+    PHYS_SLIDER_COUNT      = 36
+};
+
+typedef struct {
+    uint8_t idx;        // 0..35
+    uint8_t zone;       // 0..5
+    bool is_signed;     // true: [-5.0, +5.0], false: [0.0, 5.0]
+    const char *key;    // "belly_fat", "hip_width", "chest_muscle", ...
+    const char *label;  // "Belly Fat", "Hip Width", "Chest Muscle", ...
+} PhysiqueSlider;
+
+typedef struct {
+    bool detected;
+    bool attached;
+    bool heap_scanned;
+    uint32_t verified_clusters;
+    uint32_t float_slots;
+    uint32_t modified_entries;
+    char preset_mode[16];  // "stock", "buff", "custom"
+    char muscle_tier[20];  // "stock", "athletic", "bodybuilder", "hulk", "max", "custom"
+    char fat_tier[20];     // "stock", "lean", "soft", "chubby", "heavy", "plus", "ultra", "custom"
+    bool body_set[PHYS_SLIDER_COUNT];
+    float body_cur[PHYS_SLIDER_COUNT];
+} PhysiqueAddon;
+
 // Combined optional add-on snapshot passed into PhoneApp.
 typedef struct {
     FlyingCarsAddon fly;
+    PhysiqueAddon phys;
     ViPatchAddon vip;
     Ps5PatchesAddon ps5p;
 } AddonState;
@@ -128,6 +161,7 @@ typedef struct {
 // Dynamic menu row identifiers for optional add-on pages
 typedef enum {
     ADDON_HUB_FLYING_CARS = 1,
+    ADDON_HUB_PHYSIQUE,
     ADDON_HUB_VIPATCH,
     ADDON_HUB_PS5_PATCHES
 } AddonHubItem;
@@ -183,10 +217,25 @@ typedef enum {
 
 void addons_init(AddonState *a);
 bool addons_any_detected(const AddonState *a);
+// Keep the last good menu through two missed status polls.
+bool addons_poll_expired(unsigned *misses, bool success);
 
 // Pure JSON parser for GET http://127.0.0.1:9136/status from gta6-flying-cars.elf
 bool addons_parse_flying_cars_json(const char *json, FlyingCarsAddon *out);
 const FlyingCarsPreset *addons_flying_preset(int idx);
+
+// Pure JSON parser & tables for GET http://127.0.0.1:9138/status from gta6-physique.elf
+bool addons_physique_write_ok(const char *json);
+bool addons_parse_physique_json(const char *json, PhysiqueAddon *out);
+const char *addons_phys_fat_tier_key(int idx);
+const char *addons_phys_fat_tier_label(int idx);
+const char *addons_phys_muscle_tier_key(int idx);
+const char *addons_phys_muscle_tier_label(int idx);
+const char *addons_phys_zone_label(int zone);
+int addons_phys_zone_count(int zone);
+const PhysiqueSlider *addons_phys_zone_slider(int zone, int row);
+const PhysiqueSlider *addons_phys_slider_by_idx(int idx);
+
 const char *addons_vipatch_cf_name(uint32_t preset);
 
 // Dynamic row lists (only include installed / detected add-ons & features)

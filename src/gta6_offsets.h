@@ -106,6 +106,15 @@
 #define GTA6_ENT_FLAG_PED_NO_FALL        UINT32_C(0x419)
 #define GTA6_ENT_FLAG_VEH_GOD            UINT32_C(0x1E2)
 
+// Player progression: Max Muscle & Stamina (layouts documented in player_stats.c)
+#define GTA6_RVA_PHYS_SAVE_MGR_CAP       UINT64_C(0x0C3420D0) // u32 bucket count (32 observed)
+#define GTA6_RVA_PHYS_SAVE_MGR_ARR       UINT64_C(0x0C3420D8) // u64 -> save callback buckets, stride 0x28
+#define GTA6_RVA_WORLD_POOL_HOST_PTR     UINT64_C(0x0ABC28C8) // u64 -> script ref pool host (0x0ABC2818 + 0xB0)
+#define GTA6_RVA_STAT_MANAGER_PTR        UINT64_C(0x0DCECD10) // u64 -> g_StatManager
+#define GTA6_RVA_STAT_INT_VTABLE         UINT64_C(0x0A1DBE68) // vtable of an int32 stat object
+#define GTA6_RVA_PLAYER_CHAR_MGR_PTR     UINT64_C(0x0C31F340) // u64 -> g_PlayerCharacterManager
+#define GTA6_RVA_SET_PED_ATTR_BASE_RANK  UINT64_C(0x01A4A8C0) // bool(CPed*, int32 attr 0..36, int32 rank)
+
 // Entity & collider structure offsets
 #define GTA6_ENT_TYPE_OFF                0x30u  // uint8_t: 2 == vehicle
 #define GTA6_ENT_XFORM_OFF               0x40u  // 64 bytes: right(16), fwd(16), up(16), sectorPos(16)

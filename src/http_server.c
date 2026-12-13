@@ -1,4 +1,11 @@
+#ifndef __PROSPERO__
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "http_server.h"
+#include "vanilla_cheats.h"
+#include "vehicles.h"
+#include <time.h>
+#include <strings.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +16,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+enum {
+    CLIENT_TICKS = 120,
+    MAX_STATS_TICKS = 3000 // about 12 s at the 4 ms game loop, longer than the job's own deadline
+};
 
 static bool set_nonblocking(int fd)
 {
@@ -51,6 +63,7 @@ static void close_client(PhoneHttp *http)
         close(http->client);
     http->client = -1;
     http->received = http->response_size = http->sent = 0;
+    http->max_stats_pending = false;
 }
 
 void phone_http_close(PhoneHttp *http)
@@ -80,6 +93,12 @@ static const char *parse_req_line(char *line, char **out_method, char **out_path
 
 static void send_body(PhoneHttp *http, const char *status, const char *ctype, const char *body, size_t blen)
 {
+    if (blen >= HTTP_BODY_MAX) {
+        status = "500 Internal Server Error";
+        ctype = "application/json";
+        body = "{\"error\":\"response too large\"}\n";
+        blen = strlen(body);
+    }
     int hlen = snprintf(http->buffer, sizeof(http->buffer),
                         "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
                         "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -88,17 +107,38 @@ static void send_body(PhoneHttp *http, const char *status, const char *ctype, co
         http->response_size = 0;
         return;
     }
-    size_t room = sizeof(http->buffer) - (size_t)hlen;
-    if (blen > room) blen = room;
+
     memcpy(http->buffer + hlen, body, blen);
     http->response_size = (size_t)hlen + blen;
+}
+
+static void poll_max_stats(PhoneHttp *http, bool start)
+{
+    char body[HTTP_BODY_MAX];
+    size_t n = http->max_stats_cb(http->ctx, start, body, sizeof(body));
+    http->max_stats_pending = (n == 0);
+    http->ticks_left = n == 0 ? (start ? MAX_STATS_TICKS : http->ticks_left) : CLIENT_TICKS;
+    if (n > 0)
+        send_body(http, "200 OK", "application/json", body, n);
+}
+
+static bool valid_command(const char *cmd, long value)
+{
+    if (!strcmp(cmd, "vehicle"))
+        return value >= 1 && value <= vehicle_count();
+    if (!strcmp(cmd, "cheat"))
+        return value >= 1 && value <= vanilla_cheat_total_count();
+    if (!strcmp(cmd, "font"))
+        return value >= 0 && value <= 40;
+    return (!strcmp(cmd, "open") || !strcmp(cmd, "saveguard") || !strcmp(cmd, "cheatunlock")) &&
+           (value == 0 || value == 1);
 }
 
 static void handle_request(PhoneHttp *http, char *line)
 {
     char *method = NULL, *path = NULL;
     const char *err = parse_req_line(line, &method, &path);
-    char body[3584];
+    char body[HTTP_BODY_MAX];
     if (err) {
         size_t n = (size_t)snprintf(body, sizeof(body), "{\"error\":\"%s\"}\n", err);
         send_body(http, err, "application/json", body, n);
@@ -109,7 +149,6 @@ static void handle_request(PhoneHttp *http, char *line)
         size_t n = http->status_cb
                        ? http->status_cb(http->ctx, body, sizeof(body))
                        : (size_t)snprintf(body, sizeof(body), "{\"ok\":true}\n");
-        if (n >= sizeof(body)) n = sizeof(body) - 1;
         send_body(http, "200 OK", "application/json", body, n);
         return;
     }
@@ -117,7 +156,6 @@ static void handle_request(PhoneHttp *http, char *line)
         size_t n = http->phone_cb
                        ? http->phone_cb(http->ctx, body, sizeof(body))
                        : (size_t)snprintf(body, sizeof(body), "{\"phone_open\":false}\n");
-        if (n >= sizeof(body)) n = sizeof(body) - 1;
         send_body(http, "200 OK", "application/json", body, n);
         return;
     }
@@ -132,8 +170,16 @@ static void handle_request(PhoneHttp *http, char *line)
         size_t n = http->ui_dump_cb
                        ? http->ui_dump_cb(http->ctx, body, sizeof(body))
                        : (size_t)snprintf(body, sizeof(body), "(not attached)\n");
-        if (n >= sizeof(body)) n = sizeof(body) - 1;
         send_body(http, "200 OK", "text/plain", body, n);
+        return;
+    }
+    if (!strcmp(method, "GET") && !strcmp(path, "/stats") && http->stats_cb) {
+        size_t n = http->stats_cb(http->ctx, body, sizeof(body));
+        send_body(http, "200 OK", "application/json", body, n);
+        return;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/stats/max") && http->max_stats_cb) {
+        poll_max_stats(http, true);
         return;
     }
     if (!strcmp(method, "PUT") && !strcmp(path, "/shutdown")) {
@@ -150,14 +196,18 @@ static void handle_request(PhoneHttp *http, char *line)
             char *end = NULL;
             long val = strtol(slash + 1, &end, 10);
             char cmd[16];
-            if (klen > 0 && klen < sizeof(cmd) && end != slash + 1 && *end == '\0') {
+            if (klen > 0 && klen < sizeof(cmd) && slash[1] >= '0' && slash[1] <= '9' && *end == '\0') {
                 memcpy(cmd, key, klen);
                 cmd[klen] = '\0';
-                if (http->cmd_cb && http->cmd_cb(http->ctx, cmd, (int)val)) {
+                if (http->cmd_cb && valid_command(cmd, val)) {
+                    if (!http->cmd_cb(http->ctx, cmd, (int)val)) {
+                        const char *msg = "{\"error\":\"command unavailable or busy\"}\n";
+                        send_body(http, "409 Conflict", "application/json", msg, strlen(msg));
+                        return;
+                    }
                     size_t n = http->phone_cb
                                    ? http->phone_cb(http->ctx, body, sizeof(body))
                                    : (size_t)snprintf(body, sizeof(body), "{\"ok\":true}\n");
-                    if (n >= sizeof(body)) n = sizeof(body) - 1;
                     send_body(http, "200 OK", "application/json", body, n);
                     return;
                 }
@@ -187,27 +237,40 @@ void phone_http_tick(PhoneHttp *http)
         }
         http->client = fd;
         http->received = http->response_size = http->sent = 0;
-        http->ticks_left = 120;
+        http->ticks_left = CLIENT_TICKS;
     }
 
     if (--http->ticks_left <= 0) {
-        close_client(http);
-        return;
+        if (!http->max_stats_pending) {
+            close_client(http);
+            return;
+        }
+        http->max_stats_pending = false;
+        http->ticks_left = CLIENT_TICKS;
+        const char *msg = "{\"ok\":false,\"error\":\"stats timeout\"}\n";
+        send_body(http, "504 Gateway Timeout", "application/json", msg, strlen(msg));
     }
 
-    if (http->response_size == 0) {
+    if (http->max_stats_pending) {
+        poll_max_stats(http, false);
+    } else if (http->response_size == 0) {
         ssize_t n = recv(http->client, http->buffer + http->received,
                          sizeof(http->buffer) - 1 - http->received, 0);
         if (n > 0) {
             http->received += (size_t)n;
             http->buffer[http->received] = '\0';
-            char *eol = strstr(http->buffer, "\r\n");
-            if (!eol) eol = strchr(http->buffer, '\n');
-            if (eol) {
+            // Wait for the entire header before dispatching a state change.
+            char *eol = strchr(http->buffer, '\n');
+            if (memchr(http->buffer, '\0', http->received)) {
+                const char *msg = "{\"error\":\"invalid request\"}\n";
+                send_body(http, "400 Bad Request", "application/json", msg, strlen(msg));
+            } else if (eol && (strstr(http->buffer, "\r\n\r\n") || strstr(http->buffer, "\n\n"))) {
+                if (eol != http->buffer && eol[-1] == '\r') --eol;
                 *eol = '\0';
                 handle_request(http, http->buffer);
             } else if (http->received >= sizeof(http->buffer) - 1) {
-                send_body(http, "400 Bad Request", "application/json", "{\"error\":\"too long\"}\n", 21);
+                const char *msg = "{\"error\":\"too long\"}\n";
+                send_body(http, "400 Bad Request", "application/json", msg, strlen(msg));
             }
         } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
             close_client(http);
@@ -228,6 +291,61 @@ void phone_http_tick(PhoneHttp *http)
     }
 }
 
+static int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// A trickle of reply bytes should not extend the frame stall indefinitely.
+static bool wait_fd(int fd, short events, int64_t deadline)
+{
+    struct pollfd pfd = { .fd = fd, .events = events };
+    for (;;) {
+        int64_t remaining = deadline - monotonic_ms();
+        if (remaining <= 0) return false;
+        int rc = poll(&pfd, 1, (int)remaining);
+        if (rc < 0 && errno == EINTR) continue;
+        return rc > 0 && (pfd.revents & events) != 0;
+    }
+}
+
+// Both companions send a length and close the connection. For older builds
+// without a length, require EOF. Never treat a timeout or a full buffer as EOF.
+static bool copy_response(char *resp, size_t got, bool eof, char *out, size_t cap)
+{
+    if ((strncmp(resp, "HTTP/1.0 200 ", 13) && strncmp(resp, "HTTP/1.1 200 ", 13)) ||
+        memchr(resp, '\0', got))
+        return false;
+    const char *end = strstr(resp, "\r\n\r\n");
+    if (!end) return false;
+    const char *body = end + 4;
+    size_t len = got - (size_t)(body - resp);
+    bool have_length = false;
+    for (const char *line = strstr(resp, "\r\n"); line < end; ) {
+        line += 2;
+        const char *next = strstr(line, "\r\n");
+        if (!strncasecmp(line, "Transfer-Encoding:", 18)) return false;
+        if (!strncasecmp(line, "Content-Length:", 15)) {
+            const char *v = line + 15;
+            while (*v == ' ' || *v == '\t') ++v;
+            char *tail;
+            unsigned long expected = strtoul(v, &tail, 10);
+            if (have_length || *v < '0' || *v > '9' || tail != next || expected != len)
+                return false;
+            have_length = true;
+        }
+        line = next;
+    }
+    if (!have_length && !eof) return false;
+    if (out) {
+        if (len >= cap) return false;
+        memcpy(out, body, len + 1);
+    }
+    return true;
+}
+
 bool phone_http_loopback_req(uint16_t port, const char *method, const char *path,
                              int timeout_ms, char *body_out, size_t body_cap)
 {
@@ -236,6 +354,7 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
     if (!method || !path || timeout_ms <= 0)
         return false;
 
+    int64_t deadline = monotonic_ms() + timeout_ms;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return false;
@@ -259,9 +378,8 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
         return false;
     }
 
-    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
     if (rc < 0) {
-        if (poll(&pfd, 1, timeout_ms) <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        if (!wait_fd(fd, POLLOUT, deadline)) {
             close(fd);
             return false;
         }
@@ -283,9 +401,7 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
 
     size_t off = 0;
     while (off < (size_t)rlen) {
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        if (poll(&pfd, 1, timeout_ms) <= 0) {
+        if (!wait_fd(fd, POLLOUT, deadline)) {
             close(fd);
             return false;
         }
@@ -297,34 +413,22 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
         off += (size_t)w;
     }
 
-    char resp[2048];
+    char resp[HTTP_BUFFER_SIZE];
     size_t got = 0;
-    while (got + 1 < sizeof(resp)) {
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr <= 0)
-            break;
+    bool ok = false;
+    while (got + 1 < sizeof(resp) && wait_fd(fd, POLLIN, deadline)) {
         ssize_t r = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
-        if (r <= 0)
-            break;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            continue;
+        if (r < 0) break;
         got += (size_t)r;
+        resp[got] = '\0';
+        if (copy_response(resp, got, r == 0, body_out, body_cap)) {
+            ok = true;
+            break;
+        }
+        if (r == 0) break;
     }
     close(fd);
-    resp[got] = '\0';
-
-    if (strncmp(resp, "HTTP/1.", 7) != 0 || !strstr(resp, " 200 "))
-        return false;
-
-    const char *hdr_end = strstr(resp, "\r\n\r\n");
-    if (!hdr_end)
-        return false;
-    const char *body = hdr_end + 4;
-    if (body_out && body_cap > 0) {
-        size_t blen = strlen(body);
-        if (blen >= body_cap) blen = body_cap - 1;
-        memcpy(body_out, body, blen);
-        body_out[blen] = '\0';
-    }
-    return true;
+    return ok;
 }

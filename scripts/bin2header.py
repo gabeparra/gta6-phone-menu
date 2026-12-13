@@ -2,6 +2,7 @@
 """Convert an XO-safe cave binary + ELF into a C header and verify 0 (%rip) reads and 0 relocs."""
 
 import argparse
+import os
 import struct
 import subprocess
 import sys
@@ -26,7 +27,7 @@ def verify_no_rip_reads(elf_path: str) -> None:
 
 
 def verify_no_relocations(elf_path: str) -> None:
-    out = subprocess.check_output(["readelf", "-rW", elf_path], text=True)
+    out = subprocess.check_output(["readelf", "-rW", elf_path], text=True, env={**os.environ, "LC_ALL": "C"})
     if "no relocations" not in out.lower():
         raise RuntimeError(f"Found unexpected relocations in {elf_path}:\n{out}")
 

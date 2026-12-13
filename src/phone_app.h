@@ -15,7 +15,7 @@
 
 enum {
     PHONE_VISIBLE_ROWS = 5,
-    PHONE_STACK_MAX = 4
+    PHONE_STACK_MAX = 6
 };
 
 typedef enum {
@@ -25,11 +25,16 @@ typedef enum {
     PHONE_PAGE_FLY_TUNING,
     PHONE_PAGE_FLY_PRESETS,
     PHONE_PAGE_VEHICLES_HUB,
-    PHONE_PAGE_VEH_CAT,       // param = vehicle category 0..10
+    PHONE_PAGE_VEH_CAT,       // param = zero-based vehicle category
     PHONE_PAGE_WORLD_HUB,
     PHONE_PAGE_DIRECT_CF,     // built-in direct XO-safe timecycle color filters
     PHONE_PAGE_CHEAT_CAT,     // param = VanillaCheatCat
     PHONE_PAGE_ADDONS_HUB,
+    PHONE_PAGE_PHYSIQUE_HUB,
+    PHONE_PAGE_PHYS_FAT,
+    PHONE_PAGE_PHYS_MUSCLE,
+    PHONE_PAGE_PHYS_SLIDERS_HUB,
+    PHONE_PAGE_PHYS_ZONE,     // param = zone 0..5
     PHONE_PAGE_VIPATCH_HUB,
     PHONE_PAGE_VIPATCH_SUB,   // param = ViPatchSubmenu
     PHONE_PAGE_PS5PATCHES,
@@ -60,6 +65,21 @@ typedef struct {
 #define PHONE_ACT_PS5PATCH_CMD      UINT32_C(1u << 12)
 #define PHONE_ACT_SAVE_GUARD_TOG    UINT32_C(1u << 13)
 #define PHONE_ACT_CHEAT_UNLOCK_TOG  UINT32_C(1u << 14)
+#define PHONE_ACT_MAX_STATS         UINT32_C(1u << 15)
+#define PHONE_ACT_PHYSIQUE_CMD      UINT32_C(1u << 16)
+
+typedef enum {
+    PHYS_CMD_NONE = 0,
+    PHYS_CMD_FAT_TIER,
+    PHYS_CMD_MUSCLE_TIER,
+    PHYS_CMD_BODY_SLIDER,
+    PHYS_CMD_PRESET_TOG,
+    PHYS_CMD_RESET
+} PhysiqueCmdKind;
+
+// Pseudo cheat id for the "Max Muscle & Stamina" row, which is not a catalog cheat. Reported as
+// completed_cheat_id to show the row's "Done" badge; vanilla_cheat_by_id() never resolves it.
+#define PHONE_FEEDBACK_ID_MAX_STATS UINT16_C(0xFFF0)
 
 typedef struct {
     bool phone_open;
@@ -74,6 +94,11 @@ typedef struct {
     uint16_t feedback_cheat_id;
     uint16_t feedback_vehicle_id;
     uint64_t feedback_until_us;
+    uint64_t stats_confirm_until_us;
+    // Keep the same item selected if optional sections appear or disappear.
+    AddonHubItem last_suites[4];
+    int last_suite_count;
+    bool layout_known;
     uint16_t prev_busy_cheat_id;
     uint16_t prev_busy_vehicle_id;
 
@@ -143,6 +168,12 @@ typedef struct {
     float want_fly_lift;
     float want_fly_thrust;
     float want_fly_drag;
+
+    // Physique optional add-on command (sent via loopback HTTP :9138)
+    PhysiqueCmdKind phys_cmd;
+    int phys_idx;      // tier idx or slider idx 0..35
+    float phys_val;    // slider value
+    bool want_phys_buff;
 
     // VI-Patch optional add-on command
     ViPatchItemId vipatch_item;

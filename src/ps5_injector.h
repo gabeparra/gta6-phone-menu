@@ -3,6 +3,7 @@
 
 #include "addons.h"
 #include "cave_ipc.h"
+#include "player_stats.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -30,10 +31,14 @@ typedef struct {
     uint64_t states_va;
     uint32_t table_count;
     uint32_t entry_count;     // number of matched cheat indices (<= 62)
-    uint32_t first_hash;      // sanity check on re-apply
+    uint32_t hashes[64];      // recheck table identity before every batch
     uint32_t indices[64];
-    uint8_t orig_states[64];
+    uint64_t changed;         // only undo bits we set ourselves
+    bool restore_pending;
 } CheatUnlockCache;
+
+// Caller locates the table. This part also runs against a fake game image on the host.
+bool ps5_update_unlock_states(const PlayerStatsMem *mem, CheatUnlockCache *cache, bool enable);
 
 // Pure helper: finds an aligned run of zero bytes of length >= need_bytes
 // with margin_bytes of leading/trailing zeroes inside buf[0..buf_len).
@@ -119,6 +124,10 @@ bool ps5_injector_apply_vipatch_cmd(const Ps5GameSession *sess, ViPatchAddon *vp
                                     char *out_msg, size_t out_cap);
 bool ps5_injector_probe_ps5patches(const Ps5GameSession *sess, const ViPatchAddon *vip, Ps5PatchesAddon *out);
 bool ps5_injector_toggle_fps_counter(const Ps5GameSession *sess, bool *out_visible);
+
+// Vanilla Max Muscle & Stamina for Jason and Lucia (layers 1-3 of player_stats.h)
+bool ps5_injector_read_player_stats(const Ps5GameSession *sess, PlayerStatsSnapshot *out);
+bool ps5_injector_apply_max_stats(const Ps5GameSession *sess, PlayerMaxStatsResult *out);
 
 // Command writer to PhoneShared
 bool ps5_injector_write_command(const Ps5GameSession *sess,

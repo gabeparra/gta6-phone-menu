@@ -22,9 +22,13 @@ size_t ps5_find_zero_gap(const uint8_t *buf, size_t buf_len,
             i++;
         size_t run_end = i;
 
+        if (margin_bytes > (run_end - run_start) / 2u)
+            continue;
         size_t cand = run_start + margin_bytes;
+        if (cand > SIZE_MAX - (align - 1u))
+            continue;
         cand = (cand + align - 1u) & ~(align - 1u);
-        if (cand + need_bytes + margin_bytes <= run_end)
+        if (cand <= run_end - margin_bytes && need_bytes <= run_end - margin_bytes - cand)
             return cand;
     }
     return (size_t)-1;
@@ -95,6 +99,68 @@ bool ps5_validate_unlock_states(const uint32_t *ids,
     }
     if (out_entry_count)
         *out_entry_count = matched;
+    return true;
+}
+
+bool ps5_update_unlock_states(const PlayerStatsMem *mem, CheatUnlockCache *cache, bool enable)
+{
+    if (!cache || !mem || !mem->read || !mem->write)
+        return false;
+    if (!enable && !cache->active)
+        return true;
+    if (!cache->located || cache->entry_count == 0 || cache->entry_count > VANILLA_UNLOCK_COUNT ||
+        !cache->ids_va || !cache->states_va || cache->table_count > 16384u)
+        return false;
+
+    // Check every cached ID before touching a save that may have been reloaded.
+    uint8_t states[64];
+    for (uint32_t k = 0; k < cache->entry_count; k++) {
+        uint32_t id;
+        uint32_t i = cache->indices[k];
+        if (i >= cache->table_count ||
+            !mem->read(mem->ctx, cache->ids_va + 4u * i, &id, sizeof(id)) ||
+            id != cache->hashes[k] ||
+            !mem->read(mem->ctx, cache->states_va + i, &states[k], 1) ||
+            (states[k] & 0xf0u))
+            return false;
+    }
+
+    if (enable) {
+        if (cache->restore_pending)
+            return false;
+        // Repeated PUTs must never replace the journal with already-unlocked bytes.
+        if (cache->active)
+            return true;
+        cache->active = true;
+        for (uint32_t k = 0; k < cache->entry_count; k++) {
+            if (states[k] & VANILLA_UNLOCK_BIT)
+                continue;
+            uint8_t next = states[k] | VANILLA_UNLOCK_BIT;
+            if (!mem->write(mem->ctx, cache->states_va + cache->indices[k], &next, 1)) {
+                // Undo only successful writes. Retain the journal if rollback also fails.
+                cache->restore_pending = true;
+                (void)ps5_update_unlock_states(mem, cache, false);
+                return false;
+            }
+            cache->changed |= UINT64_C(1) << k;
+        }
+        return true;
+    }
+
+    // The other bits belong to the game and may have changed since enable.
+    for (uint32_t k = 0; k < cache->entry_count; k++) {
+        uint64_t bit = UINT64_C(1) << k;
+        if (!(cache->changed & bit))
+            continue;
+        uint8_t next = states[k] & ~VANILLA_UNLOCK_BIT;
+        if (states[k] == next || mem->write(mem->ctx, cache->states_va + cache->indices[k], &next, 1))
+            cache->changed &= ~bit;
+    }
+    if (cache->changed) {
+        cache->restore_pending = true;
+        return false;
+    }
+    memset(cache, 0, sizeof(*cache));
     return true;
 }
 
@@ -1378,7 +1444,7 @@ bool ps5_injector_set_season(const Ps5GameSession *s, uint32_t season_hash)
     if (want_set < 0)
         return false;
 
-    ps5_injector_unlock_weather(s);
+    if (!ps5_injector_unlock_weather(s)) return false;
     uint32_t active[2] = { (uint32_t)want_set, 0u };
     uint64_t zero64 = 0u;
     return raw_write(s, s->eboot_base + GTA6_RVA_WEATHER_ACTIVE, active, sizeof(active)) &&
@@ -1628,8 +1694,11 @@ bool ps5_injector_apply_vipatch_cmd(const Ps5GameSession *s, ViPatchAddon *vp,
                 bool next = (vp->active_mask & bit) == 0u;
                 float f[2] = { next ? 0.0f : 0.2f, next ? 0.0f : 0.2f };
                 uint8_t mb_u8 = next ? 0u : 1u;
-                raw_write(s, s->eboot_base + VIPATCH_RVA_MOTION_BLUR_STR, f, sizeof(f));
-                raw_write(s, s->eboot_base + VIPATCH_RVA_MOTION_BLUR_LIVE_U8, &mb_u8, 1);
+                if (!raw_write(s, s->eboot_base + VIPATCH_RVA_MOTION_BLUR_STR, f, sizeof(f)) ||
+                    !raw_write(s, s->eboot_base + VIPATCH_RVA_MOTION_BLUR_LIVE_U8, &mb_u8, 1)) {
+                    snprintf(out_msg, out_cap, "Couldn't update motion blur");
+                    return false;
+                }
                 if (next) vp->active_mask |= bit; else vp->active_mask &= ~bit;
                 snprintf(out_msg, out_cap, "Motion Blur: %s", next ? "OFF" : "ON");
                 return true;
@@ -1704,10 +1773,9 @@ static bool try_candidate_states_va(const Ps5GameSession *s,
             cache->states_va = cand_states_va;
             cache->table_count = (uint32_t)count;
             cache->entry_count = entry_count;
-            cache->first_hash = ids_buf[indices[0]];
             for (uint32_t k = 0; k < entry_count && k < 64u; ++k) {
                 cache->indices[k] = indices[k];
-                cache->orig_states[k] = st_buf[indices[k]];
+                cache->hashes[k] = ids_buf[indices[k]];
             }
             ok = true;
         }
@@ -1824,6 +1892,17 @@ static bool locate_cheat_unlock_table(const Ps5GameSession *s, CheatUnlockCache 
     return found;
 }
 
+// Adapters for portable game state access (absolute addresses).
+static bool stats_read_va(void *ctx, uint64_t addr, void *dst, size_t len)
+{
+    return raw_read((const Ps5GameSession *)ctx, addr, dst, len);
+}
+
+static bool stats_write_va(void *ctx, uint64_t addr, const void *src, size_t len)
+{
+    return raw_write((const Ps5GameSession *)ctx, addr, src, len);
+}
+
 bool ps5_injector_set_cheat_unlock(const Ps5GameSession *s,
                                    CheatUnlockCache *cache,
                                    bool enable,
@@ -1836,62 +1915,41 @@ bool ps5_injector_set_cheat_unlock(const Ps5GameSession *s,
         return false;
     }
 
-    if (!enable) {
-        if (cache->active && cache->states_va >= UINT64_C(0x100000) && cache->entry_count > 0u) {
-            uint32_t restored = 0u;
-            for (uint32_t k = 0; k < cache->entry_count && k < 64u; ++k) {
-                if (raw_write(s, cache->states_va + cache->indices[k], &cache->orig_states[k], 1))
-                    restored++;
-            }
-            cache->active = false;
-            ilog("CheatUnlock: restored %u original unlock bytes @ 0x%llx",
-                 restored, (unsigned long long)cache->states_va);
-            if (out_msg && out_cap > 0)
-                snprintf(out_msg, out_cap, "Unlock All Cheats: OFF (Restored)");
-        } else {
-            cache->active = false;
-            if (out_msg && out_cap > 0)
-                snprintf(out_msg, out_cap, "Unlock All Cheats: OFF");
-        }
-        return true;
-    }
-
-    // Re-validate cached table (in case the player loaded a different save!)
-    if (cache->located && cache->ids_va && cache->entry_count > 0u) {
-        uint32_t chk = 0u;
-        if (!raw_read(s, cache->ids_va + (uint64_t)cache->indices[0] * 4u, &chk, 4) ||
-            chk != cache->first_hash) {
-            memset(cache, 0, sizeof(*cache));
-        }
-    }
-
-    if (!cache->located && !locate_cheat_unlock_table(s, cache)) {
-        if (out_msg && out_cap > 0)
-            snprintf(out_msg, out_cap, "Unlock table not matched (logged to /log)");
+    if (enable && !cache->active && !locate_cheat_unlock_table(s, cache)) {
+        if (out_msg && out_cap) snprintf(out_msg, out_cap, "Unlock table unavailable. Load a save first.");
         return false;
     }
 
-    uint32_t applied = 0u;
-    for (uint32_t k = 0; k < cache->entry_count && k < 64u; ++k) {
-        uint8_t cur = 0u;
-        if (!raw_read(s, cache->states_va + cache->indices[k], &cur, 1))
-            continue;
-        cache->orig_states[k] = cur;
-        uint8_t next = (uint8_t)(cur | VANILLA_UNLOCK_BIT);
-        if (raw_write(s, cache->states_va + cache->indices[k], &next, 1))
-            applied++;
+    PlayerStatsMem mem = { stats_read_va, stats_write_va, (void *)(uintptr_t)s, s->eboot_base };
+    bool ok = ps5_update_unlock_states(&mem, cache, enable);
+    if (out_msg && out_cap) {
+        if (!ok)
+            snprintf(out_msg, out_cap, "%s", cache->active ? "Unlock restore incomplete. Retry Off." :
+                                                             "Unlock failed. Cheats unchanged.");
+        else if (enable)
+            snprintf(out_msg, out_cap, "Unlock All Cheats: ON (%u/61 RAM)", cache->entry_count);
+        else
+            snprintf(out_msg, out_cap, "Unlock All Cheats: OFF");
     }
-    if (applied == 0u) {
-        if (out_msg && out_cap > 0)
-            snprintf(out_msg, out_cap, "Failed writing unlock state");
+    return ok;
+}
+
+bool ps5_injector_read_player_stats(const Ps5GameSession *s, PlayerStatsSnapshot *out)
+{
+    if (!s || !s->attached || !out)
         return false;
-    }
-    cache->active = true;
-    ilog("CheatUnlock: unlocked %u/%u cheats in RAM @ states=0x%llx",
-         applied, cache->entry_count, (unsigned long long)cache->states_va);
-    if (out_msg && out_cap > 0)
-        snprintf(out_msg, out_cap, "Unlock All Cheats: ON (%u/61 RAM)", applied);
+    // No write callback: this path cannot modify the game.
+    PlayerStatsMem mem = { stats_read_va, NULL, (void *)(uintptr_t)s, s->eboot_base };
+    (void)player_stats_read(&mem, out);
     return true;
+}
+
+bool ps5_injector_apply_max_stats(const Ps5GameSession *s, PlayerMaxStatsResult *out)
+{
+    if (!s || !s->attached || !out)
+        return false;
+    PlayerStatsMem mem = { stats_read_va, stats_write_va, (void *)(uintptr_t)s, s->eboot_base };
+    return player_stats_apply_max_muscle_stamina(&mem, out);
 }
 
 bool ps5_injector_write_command(const Ps5GameSession *s,

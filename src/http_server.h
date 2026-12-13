@@ -5,7 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { PHONE_HTTP_PORT = 9137 };
+enum {
+    PHONE_HTTP_PORT = 9137,
+    HTTP_BUFFER_SIZE = 8192,
+    HTTP_BODY_MAX = 7680 // leaves room for the response headers
+};
 
 typedef struct {
     int listener;
@@ -14,8 +18,9 @@ typedef struct {
     size_t received;
     size_t response_size;
     size_t sent;
-    char buffer[4096];
+    char buffer[HTTP_BUFFER_SIZE];
     bool shutdown_requested;
+    bool max_stats_pending; // response deferred until max_stats_cb has a result
 
     const char *log_ring;
     size_t log_ring_len;
@@ -23,6 +28,11 @@ typedef struct {
     size_t (*status_cb)(void *ctx, char *out, size_t cap);
     size_t (*phone_cb)(void *ctx, char *out, size_t cap);
     size_t (*ui_dump_cb)(void *ctx, char *out, size_t cap);
+    size_t (*stats_cb)(void *ctx, char *out, size_t cap);
+    // Runs over several game frames, so it is polled: called with start=true for a new request,
+    // then start=false every tick until it returns a non-zero body length. It must always finish
+    // on its own deadline; the server only drops the client if it does not.
+    size_t (*max_stats_cb)(void *ctx, bool start, char *out, size_t cap);
     bool (*cmd_cb)(void *ctx, const char *cmd, int val);
     void *ctx;
 } PhoneHttp;
@@ -33,8 +43,8 @@ bool phone_http_open(PhoneHttp *http, uint32_t address, uint16_t port);
 void phone_http_tick(PhoneHttp *http);
 void phone_http_close(PhoneHttp *http);
 
-// Short-timeout loopback HTTP/1.0 client for optional Flying Cars add-on (127.0.0.1:9136).
-// Returns true and copies the HTTP body into body_out on 200 OK; never blocks longer than timeout_ms.
+// Loopback HTTP/1.0 client for Flying Cars and Physique.
+// Requires a complete 200 response within one timeout budget. Pass NULL to discard the body.
 bool phone_http_loopback_req(uint16_t port, const char *method, const char *path,
                              int timeout_ms, char *body_out, size_t body_cap);
 

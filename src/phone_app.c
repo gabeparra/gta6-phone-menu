@@ -23,37 +23,40 @@
 #define BOTTOM_PILL_W      (156.0f / BOTTOM_PILL_SCALEX)
 
 #define FEEDBACK_SHOW_US UINT64_C(2000000)
+#define STATS_CONFIRM_US UINT64_C(5000000)
+#define LIGHT_ON  0x28C76Fu
+#define LIGHT_OFF 0xF05255u
+_Static_assert((int)PHONE_VISIBLE_ROWS <= (int)CAVE_UI_MAX_CIRCLES, "one light per visible row");
 
 typedef enum {
-    ROOT_ITEM_FLYING_CARS = 1,
+    ROOT_ITEM_ADDONS,
     ROOT_ITEM_INSTANT,
     ROOT_ITEM_VEHICLES,
     ROOT_ITEM_PLAYER,
     ROOT_ITEM_WEAPONS,
     ROOT_ITEM_WORLD,
-    ROOT_ITEM_ADDONS,
     ROOT_ITEM_SETTINGS
 } RootItemId;
 
 // Flying Cars hub submenus: Flight Controls, Flight Tuning, Flight Presets.
 enum { FLY_HUB_SUBMENU_COUNT = 3 };
 
-// Detected external mods lead the list: only PHONE_VISIBLE_ROWS rows fit on the first screen,
-// and an Add-Ons row parked below World & Filters went unnoticed without scrolling.
-static int build_root_items(const PhoneAppInput *in, RootItemId out[8])
+// The enum follows screen order. Only the leading Add-Ons row is optional.
+// Every companion, including Flying Cars, lives inside that one section.
+static RootItemId first_root_item(const PhoneAppInput *in)
 {
-    int n = 0;
-    if (in && in->addons.fly.detected)
-        out[n++] = ROOT_ITEM_FLYING_CARS;
-    if (in && addons_any_detected(&in->addons))
-        out[n++] = ROOT_ITEM_ADDONS;
-    out[n++] = ROOT_ITEM_INSTANT;
-    out[n++] = ROOT_ITEM_VEHICLES;
-    out[n++] = ROOT_ITEM_PLAYER;
-    out[n++] = ROOT_ITEM_WEAPONS;
-    out[n++] = ROOT_ITEM_WORLD;
-    out[n++] = ROOT_ITEM_SETTINGS;
-    return n;
+    return in && addons_any_detected(&in->addons) ? ROOT_ITEM_ADDONS : ROOT_ITEM_INSTANT;
+}
+
+// Player & Wanted opens with "Max Muscle & Stamina"; its catalog cheats follow from row 1.
+static int cheat_cat_lead_rows(int param)
+{
+    return param == (int)VCHEAT_CAT_PLAYER ? 1 : 0;
+}
+
+static int cheat_cat_row_count(int param)
+{
+    return cheat_cat_lead_rows(param) + vanilla_cheat_cat_count((VanillaCheatCat)param);
 }
 
 static bool is_flying_page(PhonePageId p)
@@ -62,6 +65,15 @@ static bool is_flying_page(PhonePageId p)
            p == PHONE_PAGE_FLY_CONTROLS ||
            p == PHONE_PAGE_FLY_TUNING ||
            p == PHONE_PAGE_FLY_PRESETS;
+}
+
+static bool is_physique_page(PhonePageId p)
+{
+    return p == PHONE_PAGE_PHYSIQUE_HUB ||
+           p == PHONE_PAGE_PHYS_FAT ||
+           p == PHONE_PAGE_PHYS_MUSCLE ||
+           p == PHONE_PAGE_PHYS_SLIDERS_HUB ||
+           p == PHONE_PAGE_PHYS_ZONE;
 }
 
 static float clampf_pa(float v, float lo, float hi)
@@ -75,6 +87,20 @@ static float round_step_05(float v)
 {
     int steps = (int)floorf(v * 20.0f + 0.5f);
     return clampf_pa((float)steps * 0.05f, 0.25f, 2.00f);
+}
+
+static float round_step_25(float v, float lo, float hi)
+{
+    int steps = (int)floorf(v * 4.0f + 0.5f);
+    return clampf_pa((float)steps * 0.25f, lo, hi);
+}
+
+static bool zone_modified(const PhysiqueAddon *ph, int zone)
+{
+    for (int i = 0; i < PHYS_SLIDER_COUNT; ++i)
+        if (ph->body_set[i] && (zone < 0 || addons_phys_slider_by_idx(i)->zone == zone))
+            return true;
+    return false;
 }
 
 static void fmt_html(char *dst, size_t cap, int font_id, const char *align,
@@ -102,7 +128,7 @@ static void set_circle(CaveUiEllipse *c, float x, float y, float w, float h,
     c->rect[3] = h;
 }
 
-// Home-screen glyph: Lucide "wand-sparkles" (ISC, https://lucide.dev) flattened from its 24x24
+// Home-screen glyph: Lucide "wand-sparkles" (ISC, see NOTICES.md) flattened from its 24x24
 // stroke artwork into filled quads, because the cave only draws solid moveTo/lineTo polygons.
 enum { WAND_POLY_COUNT = 8, WAND_POLY_PTS = 4 };
 
@@ -230,8 +256,13 @@ const char *phone_app_page_title(PhonePageId page, int param)
     case PHONE_PAGE_WORLD_HUB:    return "World & Filters";
     case PHONE_PAGE_DIRECT_CF:    return "Color Filters";
     case PHONE_PAGE_CHEAT_CAT:    return vanilla_cheat_cat_title((VanillaCheatCat)param);
-    case PHONE_PAGE_ADDONS_HUB:   return "Add-Ons";
-    case PHONE_PAGE_VIPATCH_HUB:  return "VI-Patch";
+    case PHONE_PAGE_ADDONS_HUB:       return "Add-Ons";
+    case PHONE_PAGE_PHYSIQUE_HUB:     return "Physique";
+    case PHONE_PAGE_PHYS_FAT:         return "Fat Presets";
+    case PHONE_PAGE_PHYS_MUSCLE:      return "Muscle Presets";
+    case PHONE_PAGE_PHYS_SLIDERS_HUB: return "Body Sliders";
+    case PHONE_PAGE_PHYS_ZONE:        return addons_phys_zone_label(param);
+    case PHONE_PAGE_VIPATCH_HUB:      return "VI-Patch";
     case PHONE_PAGE_VIPATCH_SUB:
         switch ((ViPatchSubmenu)param) {
         case VIP_SUB_CAMERA:       return "Camera & Fun";
@@ -249,23 +280,25 @@ const char *phone_app_page_title(PhonePageId page, int param)
 int phone_app_page_row_count(PhonePageId page, int param, const PhoneAppInput *in)
 {
     switch (page) {
-    case PHONE_PAGE_ROOT: {
-        RootItemId tmp[8];
-        return build_root_items(in, tmp);
-    }
+    case PHONE_PAGE_ROOT: return ROOT_ITEM_SETTINGS - first_root_item(in) + 1;
     case PHONE_PAGE_FLYING_HUB:   return (in && in->addons.fly.detected) ? FLY_HUB_SUBMENU_COUNT : 0;
     case PHONE_PAGE_FLY_CONTROLS: return (in && in->addons.fly.detected) ? 4 : 0;
     case PHONE_PAGE_FLY_TUNING:   return (in && in->addons.fly.detected) ? 4 : 0;
     case PHONE_PAGE_FLY_PRESETS:  return (in && in->addons.fly.detected) ? FLY_PRESET_COUNT : 0;
-    case PHONE_PAGE_VEHICLES_HUB: return 1 + vehicle_cat_count(); // Vehicle Actions + 11 categories
+    case PHONE_PAGE_VEHICLES_HUB: return 1 + vehicle_cat_count();
     case PHONE_PAGE_VEH_CAT:      return vehicle_cat_item_count(param);
     case PHONE_PAGE_WORLD_HUB:    return 4; // Time & Weather, Seasons, Color Filters, Vanilla Filters
     case PHONE_PAGE_DIRECT_CF:    return 1 + direct_cf_count(); // Strength slider + 8 presets
-    case PHONE_PAGE_CHEAT_CAT:    return vanilla_cheat_cat_count((VanillaCheatCat)param);
+    case PHONE_PAGE_CHEAT_CAT:    return cheat_cat_row_count(param);
     case PHONE_PAGE_ADDONS_HUB: {
         AddonHubItem tmp[4];
         return in ? addons_hub_list(&in->addons, tmp) : 0;
     }
+    case PHONE_PAGE_PHYSIQUE_HUB:     return (in && in->addons.phys.detected) ? 5 : 0;
+    case PHONE_PAGE_PHYS_FAT:         return (in && in->addons.phys.detected) ? PHYS_FAT_TIER_COUNT : 0;
+    case PHONE_PAGE_PHYS_MUSCLE:      return (in && in->addons.phys.detected) ? PHYS_MUSCLE_TIER_COUNT : 0;
+    case PHONE_PAGE_PHYS_SLIDERS_HUB: return (in && in->addons.phys.detected) ? PHYS_ZONE_COUNT : 0;
+    case PHONE_PAGE_PHYS_ZONE:        return (in && in->addons.phys.detected) ? addons_phys_zone_count(param) : 0;
     case PHONE_PAGE_VIPATCH_HUB: {
         ViPatchSubmenu tmp[4];
         return in ? addons_vipatch_submenus(&in->addons.vip, tmp) : 0;
@@ -306,6 +339,8 @@ static void sync_frame_scroll(PhoneNavFrame *f, int count)
 
 static void nav_reset_root(PhoneApp *app)
 {
+    app->stats_confirm_until_us = 0;
+    app->hold_btn = 0;
     int saved_row = app->stack[0].selected_row;
     int saved_top = app->stack[0].scroll_top;
     memset(app->stack, 0, sizeof(app->stack));
@@ -313,6 +348,43 @@ static void nav_reset_root(PhoneApp *app)
     app->stack[0].selected_row = saved_row;
     app->stack[0].scroll_top = saved_top;
     app->depth = 1;
+}
+
+// Keep the parent selection stable even if discovery runs several pages deep.
+static bool update_sections(PhoneApp *app, const PhoneAppInput *in)
+{
+    AddonHubItem suites[4] = {0};
+    int n = addons_hub_list(&in->addons, suites);
+    bool changed = app->layout_known && memcmp(suites, app->last_suites, sizeof(suites)) != 0;
+    int old_n = app->last_suite_count;
+    bool root_changed = (old_n > 0) != (n > 0);
+    if (changed) {
+        if (root_changed) {
+            PhoneNavFrame *root = &app->stack[0];
+            // Removing a selected Add-Ons row falls back to Instant Cheats.
+            root->selected_row += n ? 1 : -1;
+            sync_frame_scroll(root, phone_app_page_row_count(PHONE_PAGE_ROOT, 0, in));
+        }
+
+        PhoneNavFrame *hub = &app->stack[1];
+        if (app->depth > 1 && hub->page == PHONE_PAGE_ADDONS_HUB) {
+            if (hub->selected_row >= 0 && hub->selected_row < old_n) {
+                for (int i = 0; i < n; ++i) {
+                    if (suites[i] == app->last_suites[hub->selected_row]) {
+                        hub->selected_row = i;
+                        break;
+                    }
+                }
+            }
+            sync_frame_scroll(hub, n);
+        }
+        app->dirty = true;
+    }
+    memcpy(app->last_suites, suites, sizeof(suites));
+    app->last_suite_count = n;
+    app->layout_known = true;
+    // A new companion changes the count without moving the existing root rows.
+    return changed && (app->depth > 1 || root_changed);
 }
 
 static void nav_push(PhoneApp *app, PhonePageId page, int param)
@@ -354,6 +426,7 @@ void phone_app_set_open(PhoneApp *app, bool open)
         return;
     bool next = open && app->phone_open;
     if (app->app_open != next) {
+        app->stats_confirm_until_us = 0;
         app->app_open = next;
         if (next)
             nav_reset_root(app);
@@ -560,6 +633,8 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
     if (app->hold_btn && !(buttons & app->hold_btn))
         app->hold_btn = 0u;
 
+    bool layout_changed = update_sections(app, in);
+    int prev_depth = app->depth;
     // Auto-unwind if an optional add-on disappears while browsing its submenu.
     while (app->depth > 1) {
         PhoneNavFrame *cf = cur_frame(app);
@@ -572,8 +647,24 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
     int row_count = phone_app_page_row_count(frame->page, frame->param, in);
     sync_frame_scroll(frame, row_count);
 
-    // Back / Close on Circle
-    if ((pressed & GAME_PAD_CIRCLE) && !is_busy) {
+    // Never apply input intended for a vanished row to the page beneath it.
+    if (prev_depth != app->depth || (layout_changed &&
+        (frame->page == PHONE_PAGE_ROOT || frame->page == PHONE_PAGE_ADDONS_HUB))) {
+        pressed = 0;
+        app->hold_btn = 0;
+    }
+
+    if (app->stats_confirm_until_us && (in->now_us >= app->stats_confirm_until_us ||
+        is_busy || (pressed & (GAME_PAD_UP | GAME_PAD_DOWN | GAME_PAD_CIRCLE)))) {
+        app->stats_confirm_until_us = 0;
+        app->dirty = true;
+        if (pressed & GAME_PAD_CIRCLE)
+            pressed &= ~GAME_PAD_CIRCLE;
+    }
+
+    // A running pad sequence owns Circle. Spawning and stat updates can finish in the background.
+    if ((pressed & GAME_PAD_CIRCLE) &&
+        (!in->busy_cheat_id || in->busy_cheat_id == PHONE_FEEDBACK_ID_MAX_STATS)) {
         app->mask_circle_until_release = true;
         if (nav_pop(app)) {
             PhoneNavFrame *pf = cur_frame(app);
@@ -594,11 +685,13 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
     }
 
     if (row_count > 0) {
-        if (repeat_fires(app, GAME_PAD_UP, buttons, pressed, in->now_us, 300000u, 130000u)) {
+        uint64_t interval = row_count > 10 && in->now_us >= app->hold_start_us + 900000u
+                            ? 85000u : 130000u;
+        if (repeat_fires(app, GAME_PAD_UP, buttons, pressed, in->now_us, 300000u, interval)) {
             frame->selected_row = (frame->selected_row + row_count - 1) % row_count;
             sync_frame_scroll(frame, row_count);
             app->dirty = true;
-        } else if (repeat_fires(app, GAME_PAD_DOWN, buttons, pressed, in->now_us, 300000u, 130000u)) {
+        } else if (repeat_fires(app, GAME_PAD_DOWN, buttons, pressed, in->now_us, 300000u, interval)) {
             frame->selected_row = (frame->selected_row + 1) % row_count;
             sync_frame_scroll(frame, row_count);
             app->dirty = true;
@@ -611,25 +704,28 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
     else if (repeat_fires(app, GAME_PAD_RIGHT, buttons, pressed, in->now_us, 250000u, 80000u))
         delta = +1;
 
+    if (delta && row_count > PHONE_VISIBLE_ROWS &&
+        (frame->page == PHONE_PAGE_VEH_CAT || frame->page == PHONE_PAGE_VEHICLES_HUB ||
+         frame->page == PHONE_PAGE_CHEAT_CAT)) {
+        frame->selected_row += delta * PHONE_VISIBLE_ROWS;
+        sync_frame_scroll(frame, row_count);
+        app->stats_confirm_until_us = 0;
+        app->dirty = true;
+    }
     bool confirm = (pressed & GAME_PAD_CROSS) != 0u;
     int sel = frame->selected_row;
 
     switch (frame->page) {
     case PHONE_PAGE_ROOT:
-        if (confirm) {
-            RootItemId items[8];
-            int cnt = build_root_items(in, items);
-            if (sel >= 0 && sel < cnt) {
-                switch (items[sel]) {
-                case ROOT_ITEM_FLYING_CARS: nav_push(app, PHONE_PAGE_FLYING_HUB, 0); break;
-                case ROOT_ITEM_INSTANT:     nav_push(app, PHONE_PAGE_CHEAT_CAT, VCHEAT_CAT_INSTANT); break;
-                case ROOT_ITEM_VEHICLES:    nav_push(app, PHONE_PAGE_VEHICLES_HUB, 0); break;
-                case ROOT_ITEM_PLAYER:      nav_push(app, PHONE_PAGE_CHEAT_CAT, VCHEAT_CAT_PLAYER); break;
-                case ROOT_ITEM_WEAPONS:     nav_push(app, PHONE_PAGE_CHEAT_CAT, VCHEAT_CAT_WEAPONS); break;
-                case ROOT_ITEM_WORLD:       nav_push(app, PHONE_PAGE_WORLD_HUB, 0); break;
-                case ROOT_ITEM_ADDONS:      nav_push(app, PHONE_PAGE_ADDONS_HUB, 0); break;
-                case ROOT_ITEM_SETTINGS:    nav_push(app, PHONE_PAGE_SETTINGS, 0); break;
-                }
+        if (confirm && sel >= 0 && sel < row_count) {
+            switch ((RootItemId)(first_root_item(in) + sel)) {
+            case ROOT_ITEM_INSTANT:     nav_push(app, PHONE_PAGE_CHEAT_CAT, VCHEAT_CAT_INSTANT); break;
+            case ROOT_ITEM_VEHICLES:    nav_push(app, PHONE_PAGE_VEHICLES_HUB, 0); break;
+            case ROOT_ITEM_PLAYER:      nav_push(app, PHONE_PAGE_CHEAT_CAT, VCHEAT_CAT_PLAYER); break;
+            case ROOT_ITEM_WEAPONS:     nav_push(app, PHONE_PAGE_CHEAT_CAT, VCHEAT_CAT_WEAPONS); break;
+            case ROOT_ITEM_WORLD:       nav_push(app, PHONE_PAGE_WORLD_HUB, 0); break;
+            case ROOT_ITEM_ADDONS:      nav_push(app, PHONE_PAGE_ADDONS_HUB, 0); break;
+            case ROOT_ITEM_SETTINGS:    nav_push(app, PHONE_PAGE_SETTINGS, 0); break;
             }
         }
         break;
@@ -652,6 +748,8 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
                     app->dirty = true;
                 }
             } else if (sel == 1) {
+                if (!fl->cruise_active && (!fl->enabled || !fl->in_vehicle || fl->on_wheels))
+                    break;
                 if (confirm || (delta > 0 && !fl->cruise_active) || (delta < 0 && fl->cruise_active)) {
                     out.want_fly_cruise = confirm ? !fl->cruise_active : (delta > 0);
                     out.actions |= PHONE_ACT_FLY_CRUISE;
@@ -758,8 +856,17 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
 
     case PHONE_PAGE_CHEAT_CAT:
         if (confirm && !is_busy) {
-            const VanillaCheat *c = vanilla_cheat_in_cat((VanillaCheatCat)frame->param, sel);
-            if (c) {
+            int lead = cheat_cat_lead_rows(frame->param);
+            const VanillaCheat *c = vanilla_cheat_in_cat((VanillaCheatCat)frame->param, sel - lead);
+            if (sel < lead) {
+                if (app->stats_confirm_until_us) {
+                    app->stats_confirm_until_us = 0;
+                    out.actions |= PHONE_ACT_MAX_STATS;
+                } else {
+                    app->stats_confirm_until_us = in->now_us + STATS_CONFIRM_US;
+                }
+                app->dirty = true;
+            } else if (c) {
                 out.requested_cheat_id = c->id;
                 out.actions |= PHONE_ACT_RUN_CHEAT;
                 app->dirty = true;
@@ -773,8 +880,75 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
             int cnt = addons_hub_list(&in->addons, list);
             if (sel >= 0 && sel < cnt) {
                 if (list[sel] == ADDON_HUB_FLYING_CARS)      nav_push(app, PHONE_PAGE_FLYING_HUB, 0);
+                else if (list[sel] == ADDON_HUB_PHYSIQUE)    nav_push(app, PHONE_PAGE_PHYSIQUE_HUB, 0);
                 else if (list[sel] == ADDON_HUB_VIPATCH)     nav_push(app, PHONE_PAGE_VIPATCH_HUB, 0);
                 else if (list[sel] == ADDON_HUB_PS5_PATCHES) nav_push(app, PHONE_PAGE_PS5PATCHES, 0);
+            }
+        }
+        break;
+
+    case PHONE_PAGE_PHYSIQUE_HUB:
+        if (confirm || (sel == 3 && delta != 0)) {
+            if (sel == 0 && confirm) {
+                nav_push(app, PHONE_PAGE_PHYS_FAT, 0);
+            } else if (sel == 1 && confirm) {
+                nav_push(app, PHONE_PAGE_PHYS_MUSCLE, 0);
+            } else if (sel == 2 && confirm) {
+                nav_push(app, PHONE_PAGE_PHYS_SLIDERS_HUB, 0);
+            } else if (sel == 3) {
+                bool is_buff = strcmp(in->addons.phys.preset_mode, "buff") == 0;
+                if (confirm || (delta > 0 && !is_buff) || (delta < 0 && is_buff)) {
+                    out.phys_cmd = PHYS_CMD_PRESET_TOG;
+                    out.want_phys_buff = confirm ? !is_buff : (delta > 0);
+                    out.actions |= PHONE_ACT_PHYSIQUE_CMD;
+                    app->dirty = true;
+                }
+            } else if (sel == 4 && confirm) {
+                out.phys_cmd = PHYS_CMD_RESET;
+                out.actions |= PHONE_ACT_PHYSIQUE_CMD;
+                app->dirty = true;
+            }
+        }
+        break;
+
+    case PHONE_PAGE_PHYS_FAT:
+        if (confirm && sel >= 0 && sel < PHYS_FAT_TIER_COUNT) {
+            out.phys_cmd = PHYS_CMD_FAT_TIER;
+            out.phys_idx = sel;
+            out.actions |= PHONE_ACT_PHYSIQUE_CMD;
+            app->dirty = true;
+        }
+        break;
+
+    case PHONE_PAGE_PHYS_MUSCLE:
+        if (confirm && sel >= 0 && sel < PHYS_MUSCLE_TIER_COUNT) {
+            out.phys_cmd = PHYS_CMD_MUSCLE_TIER;
+            out.phys_idx = sel;
+            out.actions |= PHONE_ACT_PHYSIQUE_CMD;
+            app->dirty = true;
+        }
+        break;
+
+    case PHONE_PAGE_PHYS_SLIDERS_HUB:
+        if (confirm && sel >= 0 && sel < PHYS_ZONE_COUNT)
+            nav_push(app, PHONE_PAGE_PHYS_ZONE, sel);
+        break;
+
+    case PHONE_PAGE_PHYS_ZONE:
+        if (confirm || delta != 0) {
+            const PhysiqueSlider *sl = addons_phys_zone_slider(frame->param, sel);
+            if (sl) {
+                int d = delta != 0 ? delta : (confirm ? +1 : 0);
+                float cur = in->addons.phys.body_set[sl->idx] ? in->addons.phys.body_cur[sl->idx] : 0.0f;
+                float lo = sl->is_signed ? -5.0f : 0.0f;
+                float nv = round_step_25(cur + (float)d * 0.25f, lo, 5.0f);
+                if (!in->addons.phys.body_set[sl->idx] || fabsf(nv - cur) > 0.001f) {
+                    out.phys_cmd = PHYS_CMD_BODY_SLIDER;
+                    out.phys_idx = sl->idx;
+                    out.phys_val = nv;
+                    out.actions |= PHONE_ACT_PHYSIQUE_CMD;
+                    app->dirty = true;
+                }
             }
         }
         break;
@@ -789,7 +963,7 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
         break;
 
     case PHONE_PAGE_VIPATCH_SUB:
-        if (confirm || delta != 0) {
+        if (!is_busy && (confirm || delta != 0)) {
             ViPatchItemId items[16];
             int cnt = addons_vipatch_items(&in->addons.vip, (ViPatchSubmenu)frame->param, items);
             if (sel >= 0 && sel < cnt) {
@@ -961,8 +1135,9 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
 
     // Slot 3: Page title (size scaled gently for longer subcategory titles).
     const char *title = phone_app_page_title(page, param);
-    int title_sz = (strlen(title) > 14) ? 36 : 42;
-    set_text(&slots[3], sx + 4.0f, 68.0f, 332.0f, 64.0f, fid, "left", title_sz,
+    size_t title_len = strlen(title);
+    int title_sz = title_len >= 19 ? 28 : title_len >= 17 ? 31 : title_len >= 14 ? 36 : 42;
+    set_text(&slots[3], sx + 4.0f, 68.0f, 340.0f, 64.0f, fid, "left", title_sz,
              "F5F5F7", title, false, 0u, 1.0f);
 
     int row_count = phone_app_page_row_count(page, param, in);
@@ -980,7 +1155,12 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
     char hdr_r[96];
     const char *st_col = "8E919B";
     const char *st_txt = "Ready";
-    if (is_busy) {
+    bool stats_busy = in->busy_cheat_id == PHONE_FEEDBACK_ID_MAX_STATS;
+    bool stats_row = page == PHONE_PAGE_CHEAT_CAT && param == VCHEAT_CAT_PLAYER && sel == 0;
+    if (stats_busy) {
+        st_txt = "Applying";
+        st_col = "F59E0B";
+    } else if (is_busy) {
         st_col = "F59E0B";
         st_txt = (in->busy_vehicle_id != VEHICLE_ID_NONE) ? "Spawning" : "Sending";
     } else if (is_flying_page(page)) {
@@ -992,7 +1172,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
     }
     snprintf(hdr_r, sizeof(hdr_r), "%d / %d<br><font size=\"22\" color=\"#%s\">%s</font>",
              (row_count > 0) ? (sel + 1) : 0, row_count, st_col, st_txt);
-    set_text(&slots[4], 344.0f, 66.0f, 144.0f, 84.0f, fid, "right", 26,
+    set_text(&slots[4], 364.0f, 66.0f, 124.0f, 84.0f, fid, "right", 26,
              "A1A5B0", hdr_r, false, 0u, 1.0f);
 
     const float list_y = 180.0f;
@@ -1000,9 +1180,10 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
     const float row_stride = 122.0f;
     const float row_w = sw - 16.0f;
     uint32_t slider_slot = 0u;
+    uint32_t lights = 0u;
+    const bool phys_active = in->addons.phys.modified_entries > 0;
+    const bool flight_active = in->addons.fly.detected && in->addons.fly.enabled;
 
-    RootItemId root_items[8];
-    int root_cnt = (page == PHONE_PAGE_ROOT) ? build_root_items(in, root_items) : 0;
     AddonHubItem addon_items[4];
     int addon_cnt = (page == PHONE_PAGE_ADDONS_HUB) ? addons_hub_list(&in->addons, addon_items) : 0;
     ViPatchSubmenu vip_subs[4];
@@ -1027,75 +1208,63 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
         const char *label = "";
         char val_txt[28] = "";
         bool pill_bg = false;
+        int light = -1; // -1 for sections without an on/off state
         uint32_t pcol = 0x2B2D36u;
         const char *tcol = is_sel ? "111216" : "A1A5B0";
         bool is_slider = false;
         float slider_frac = 0.0f;
         bool use_compact_lbl = false;
+        int label_size = 0; // 0 = standard or compact size
 
         switch (page) {
         case PHONE_PAGE_ROOT:
-            if (r < root_cnt) {
-                switch (root_items[r]) {
-                case ROOT_ITEM_FLYING_CARS:
-                    // A submenu hub like the rows below it: show its submenu count, not the
-                    // flight state (that On/Off pill lives on Flight Controls).
-                    label = "Flying Cars";
-                    snprintf(val_txt, sizeof(val_txt), "%d >", FLY_HUB_SUBMENU_COUNT);
-                    break;
-                case ROOT_ITEM_INSTANT:
-                    label = "Instant Cheats";
-                    snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_INSTANT));
-                    break;
-                case ROOT_ITEM_VEHICLES:
-                    label = "Vehicles";
-                    snprintf(val_txt, sizeof(val_txt), "%d >", VEHICLE_TOTAL_COUNT);
-                    break;
-                case ROOT_ITEM_PLAYER:
-                    label = "Player & Wanted";
-                    snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_PLAYER));
-                    break;
-                case ROOT_ITEM_WEAPONS:
-                    label = "Weapons & Chaos";
-                    snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_WEAPONS));
-                    break;
-                case ROOT_ITEM_WORLD:
-                    label = "World & Filters";
-                    snprintf(val_txt, sizeof(val_txt), "4 >");
-                    break;
-                case ROOT_ITEM_ADDONS: {
-                    AddonHubItem htmp[4];
-                    label = "Add-Ons";
-                    snprintf(val_txt, sizeof(val_txt), "%d >", addons_hub_list(&in->addons, htmp));
-                    break;
-                }
-                case ROOT_ITEM_SETTINGS: {
-                    int on_cnt = (in->save_guard_enabled ? 1 : 0) + (in->cheat_unlock_enabled ? 1 : 0);
-                    label = "Settings";
-                    if (on_cnt > 0) {
-                        pill_bg = true;
-                        snprintf(val_txt, sizeof(val_txt), "%d On", on_cnt);
-                        pcol = 0x2FB350u;
-                        tcol = "FFFFFF";
-                    } else {
-                        snprintf(val_txt, sizeof(val_txt), "2 >");
-                    }
-                    break;
-                }
-                }
+            switch ((RootItemId)(first_root_item(in) + r)) {
+            case ROOT_ITEM_INSTANT:
+                label = "Instant Cheats";
+                snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_INSTANT));
+                break;
+            case ROOT_ITEM_VEHICLES:
+                label = "Vehicles";
+                snprintf(val_txt, sizeof(val_txt), "%d >", vehicle_count());
+                break;
+            case ROOT_ITEM_PLAYER:
+                label = "Player & Wanted";
+                snprintf(val_txt, sizeof(val_txt), "%d >", cheat_cat_row_count(VCHEAT_CAT_PLAYER));
+                break;
+            case ROOT_ITEM_WEAPONS:
+                label = "Weapons & Chaos";
+                snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_WEAPONS));
+                break;
+            case ROOT_ITEM_WORLD:
+                label = "World & Filters";
+                snprintf(val_txt, sizeof(val_txt), "4 >");
+                break;
+            case ROOT_ITEM_ADDONS: {
+                AddonHubItem htmp[4];
+                label = "Add-Ons";
+                light = flight_active || phys_active || in->addons.vip.active_mask ||
+                        in->addons.ps5p.fps_counter_visible;
+                snprintf(val_txt, sizeof(val_txt), "%d >", addons_hub_list(&in->addons, htmp));
+                break;
+            }
+            case ROOT_ITEM_SETTINGS:
+                label = "Settings";
+                light = in->save_guard_enabled || in->cheat_unlock_enabled;
+                snprintf(val_txt, sizeof(val_txt), "2 >");
+                break;
             }
             break;
 
         case PHONE_PAGE_FLYING_HUB:
             if (r == 0) {
                 label = "Flight Controls";
-                snprintf(val_txt, sizeof(val_txt), "%s", in->addons.fly.enabled ? "On" : "Off");
-                pill_bg = true;
-                pcol = in->addons.fly.enabled ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
-                tcol = in->addons.fly.enabled ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
+                light = flight_active;
+                snprintf(val_txt, sizeof(val_txt), "%d >",
+                         phone_app_page_row_count(PHONE_PAGE_FLY_CONTROLS, 0, in));
             } else if (r == 1) {
                 label = "Flight Tuning";
-                snprintf(val_txt, sizeof(val_txt), "3 >");
+                snprintf(val_txt, sizeof(val_txt), "%d >",
+                         phone_app_page_row_count(PHONE_PAGE_FLY_TUNING, 0, in));
             } else {
                 label = "Flight Presets";
                 snprintf(val_txt, sizeof(val_txt), "%d >", FLY_PRESET_COUNT);
@@ -1108,28 +1277,28 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             if (r == 0) {
                 label = "Flying Cars";
                 snprintf(val_txt, sizeof(val_txt), "%s", fl->enabled ? "On" : "Off");
-                pcol = fl->enabled ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                pcol = fl->enabled ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = fl->enabled ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
             } else if (r == 1) {
                 label = "Cruise Control";
                 if (fl->cruise_active) {
                     snprintf(val_txt, sizeof(val_txt), "%.0f", fl->speed_mps * 3.6f);
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                 } else {
-                    snprintf(val_txt, sizeof(val_txt), "%s", (fl->enabled && !fl->on_wheels) ? "L3" : "Off");
+                    snprintf(val_txt, sizeof(val_txt), "Off");
                     pcol = is_sel ? 0xC8CCD6u : 0x2C2E38u;
                     tcol = is_sel ? "111216" : "A1A5B0";
                 }
             } else if (r == 2) {
                 label = "Soft Landing";
                 snprintf(val_txt, sizeof(val_txt), "%s", fl->soft_landing ? "On" : "Off");
-                pcol = fl->soft_landing ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                pcol = fl->soft_landing ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = fl->soft_landing ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
             } else {
                 label = "NPC Float";
                 snprintf(val_txt, sizeof(val_txt), "%s", fl->npc_float ? "On" : "Off");
-                pcol = fl->npc_float ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                pcol = fl->npc_float ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = fl->npc_float ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
             }
             break;
@@ -1163,7 +1332,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 bool active = fabsf(in->addons.fly.lift - pr->lift) < 0.02f &&
                               fabsf(in->addons.fly.thrust - pr->thrust) < 0.02f &&
                               fabsf(in->addons.fly.drag - pr->drag) < 0.02f;
-                pcol = active ? 0x2FB350u : (is_sel ? 0x111216u : 0x2C2E38u);
+                pcol = active ? 0x157443u : (is_sel ? 0x111216u : 0x2C2E38u);
                 tcol = "FFFFFF";
             }
             break;
@@ -1193,7 +1362,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                     tcol = "FFFFFF";
                 } else if (app->feedback_vehicle_id == ve->id && in->now_us < app->feedback_until_us) {
                     snprintf(val_txt, sizeof(val_txt), "Done");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                 } else {
                     snprintf(val_txt, sizeof(val_txt), "Spawn");
@@ -1213,14 +1382,8 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_SEASONS));
             } else if (r == 2) {
                 label = "Color Filters";
-                if (in->direct_cf_preset > 0) {
-                    pill_bg = true;
-                    snprintf(val_txt, sizeof(val_txt), "On");
-                    pcol = 0x2FB350u;
-                    tcol = "FFFFFF";
-                } else {
-                    snprintf(val_txt, sizeof(val_txt), "%d >", direct_cf_count() - 1);
-                }
+                light = in->direct_cf_preset > 0;
+                snprintf(val_txt, sizeof(val_txt), "%d >", direct_cf_count() - 1);
             } else {
                 label = "Vanilla Filters";
                 snprintf(val_txt, sizeof(val_txt), "%d >", vanilla_cheat_cat_count(VCHEAT_CAT_VANILLA_FILTERS));
@@ -1240,20 +1403,32 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             } else {
                 const DirectColorFilter *cf = direct_cf_preset(r - 1);
                 if (cf) {
-                    label = cf->name;
+                    label = r == 1 ? "No Filter" : cf->name;
                     use_compact_lbl = true;
                     pill_bg = true;
                     bool active = (in->direct_cf_preset == r - 1);
-                    snprintf(val_txt, sizeof(val_txt), "%s", active ? "On" : "Set");
-                    pcol = active ? 0x2FB350u : (is_sel ? 0x111216u : 0x2C2E38u);
+                    snprintf(val_txt, sizeof(val_txt), "%s", active ? "Active" : "Set");
+                    pcol = active ? 0x157443u : (is_sel ? 0x111216u : 0x2C2E38u);
                     tcol = "FFFFFF";
                 }
             }
             break;
 
         case PHONE_PAGE_CHEAT_CAT: {
-            const VanillaCheat *c = vanilla_cheat_in_cat((VanillaCheatCat)param, r);
-            if (c) {
+            int lead = cheat_cat_lead_rows(param);
+            const VanillaCheat *c = vanilla_cheat_in_cat((VanillaCheatCat)param, r - lead);
+            if (r < lead) {
+                bool done = app->feedback_cheat_id == PHONE_FEEDBACK_ID_MAX_STATS &&
+                            in->now_us < app->feedback_until_us;
+                label = "Max Muscle & Stamina";
+                label_size = 26; // the label field does not wrap, and this is wider than any cheat name
+                pill_bg = true;
+                snprintf(val_txt, sizeof(val_txt), "%s", stats_busy ? "..." :
+                         app->stats_confirm_until_us ? "Apply?" : done ? "Done" : "Set");
+                pcol = stats_busy || app->stats_confirm_until_us ? 0x994600u :
+                       done ? 0x157443u : (is_sel ? 0x111216u : 0x2C2E38u);
+                tcol = done ? "FFFFFF" : "F5F5F7";
+            } else if (c) {
                 label = c->name;
                 if (c->id == VCHEAT_ID_HAUNERS_HAT && (in->addons.ps5p.installed_mask & PS5PF_ALL_WEAPONS))
                     label = "All Weapons+Trunk";
@@ -1267,18 +1442,18 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 } else if (tbit != 0u) {
                     bool is_on = (in->direct_toggles_mask & tbit) != 0u;
                     snprintf(val_txt, sizeof(val_txt), "%s", is_on ? "On" : "Off");
-                    pcol = is_on ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                    pcol = is_on ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                     tcol = is_on ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
                 } else if (app->feedback_cheat_id == c->id && in->now_us < app->feedback_until_us) {
                     snprintf(val_txt, sizeof(val_txt), "Done");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                 } else if (c->kind == VCHEAT_DIRECT_TABLE || c->kind == VCHEAT_DIRECT_ACTION) {
                     snprintf(val_txt, sizeof(val_txt), "Now");
                     pcol = is_sel ? 0x111216u : 0x2C2E38u;
                     tcol = "F5F5F7";
                 } else {
-                    snprintf(val_txt, sizeof(val_txt), "%s", c->is_toggle ? "Tog" : "Run");
+                    snprintf(val_txt, sizeof(val_txt), "%s", c->is_toggle ? "Toggle" : "Run");
                     pcol = is_sel ? 0xC8CCD6u : 0x2C2E38u;
                     tcol = is_sel ? "111216" : "A1A5B0";
                 }
@@ -1290,18 +1465,119 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             if (r < addon_cnt) {
                 if (addon_items[r] == ADDON_HUB_FLYING_CARS) {
                     label = "Flying Cars";
+                    light = flight_active;
                     snprintf(val_txt, sizeof(val_txt), "%d >", FLY_HUB_SUBMENU_COUNT);
+                } else if (addon_items[r] == ADDON_HUB_PHYSIQUE) {
+                    label = "Physique";
+                    light = phys_active;
+                    snprintf(val_txt, sizeof(val_txt), "%d >",
+                             phone_app_page_row_count(PHONE_PAGE_PHYSIQUE_HUB, 0, in));
                 } else if (addon_items[r] == ADDON_HUB_VIPATCH) {
                     ViPatchSubmenu stmp[4];
                     label = "VI-Patch";
+                    light = in->addons.vip.active_mask != 0;
                     snprintf(val_txt, sizeof(val_txt), "%d >", addons_vipatch_submenus(&in->addons.vip, stmp));
                 } else {
                     Ps5PatchItemId ptmp[8];
                     label = "GTA VI Patches";
+                    if (in->addons.ps5p.installed_mask & PS5PF_FPS_COUNTER)
+                        light = in->addons.ps5p.fps_counter_visible;
                     snprintf(val_txt, sizeof(val_txt), "%d >", addons_ps5patches_items(&in->addons.ps5p, ptmp));
                 }
             }
             break;
+
+        case PHONE_PAGE_PHYSIQUE_HUB: {
+            const PhysiqueAddon *ph = &in->addons.phys;
+            if (r == 0) {
+                label = "Fat Presets";
+                light = strcmp(ph->fat_tier, "stock") != 0;
+                snprintf(val_txt, sizeof(val_txt), "%d >", PHYS_FAT_TIER_COUNT);
+            } else if (r == 1) {
+                label = "Muscle Presets";
+                light = strcmp(ph->muscle_tier, "stock") != 0;
+                snprintf(val_txt, sizeof(val_txt), "%d >", PHYS_MUSCLE_TIER_COUNT);
+            } else if (r == 2) {
+                label = "Body Sliders";
+                light = zone_modified(ph, -1);
+                snprintf(val_txt, sizeof(val_txt), "%d >", PHYS_SLIDER_COUNT);
+            } else if (r == 3) {
+                bool is_buff = strcmp(ph->preset_mode, "buff") == 0;
+                label = "Jason Buff Tag";
+                use_compact_lbl = true;
+                pill_bg = true;
+                snprintf(val_txt, sizeof(val_txt), "%s", is_buff ? "Buff" : "Stock");
+                pcol = is_buff ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                tcol = is_buff ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
+            } else {
+                label = "Reset All Body";
+                use_compact_lbl = true;
+                pill_bg = true;
+                snprintf(val_txt, sizeof(val_txt), "%s", ph->modified_entries > 0u ? "Reset" : "Stock");
+                pcol = is_sel ? 0x111216u : 0x2C2E38u;
+                tcol = "F5F5F7";
+            }
+            break;
+        }
+
+        case PHONE_PAGE_PHYS_FAT: {
+            const char *k = addons_phys_fat_tier_key(r);
+            bool active = strcmp(in->addons.phys.fat_tier, k) == 0;
+            label = (r == 0) ? "Stock (Reset Fat)" : addons_phys_fat_tier_label(r);
+            use_compact_lbl = (r == 0);
+            pill_bg = true;
+            snprintf(val_txt, sizeof(val_txt), "%s", active ? "On" : (r == 0 ? "Reset" : "Set"));
+            pcol = active ? 0x157443u : (is_sel ? 0x111216u : 0x2C2E38u);
+            tcol = "FFFFFF";
+            break;
+        }
+
+        case PHONE_PAGE_PHYS_MUSCLE: {
+            const char *k = addons_phys_muscle_tier_key(r);
+            bool active = strcmp(in->addons.phys.muscle_tier, k) == 0;
+            label = (r == 0) ? "Stock (Reset)" : addons_phys_muscle_tier_label(r);
+            use_compact_lbl = (r == 0);
+            pill_bg = true;
+            snprintf(val_txt, sizeof(val_txt), "%s", active ? "On" : (r == 0 ? "Reset" : "Set"));
+            pcol = active ? 0x157443u : (is_sel ? 0x111216u : 0x2C2E38u);
+            tcol = "FFFFFF";
+            break;
+        }
+
+        case PHONE_PAGE_PHYS_SLIDERS_HUB:
+            label = addons_phys_zone_label(r);
+            light = zone_modified(&in->addons.phys, r);
+            snprintf(val_txt, sizeof(val_txt), "%d >", addons_phys_zone_count(r));
+            break;
+
+        case PHONE_PAGE_PHYS_ZONE: {
+            const PhysiqueSlider *sl = addons_phys_zone_slider(param, r);
+            if (sl) {
+                const PhysiqueAddon *ph = &in->addons.phys;
+                bool is_set = ph->body_set[sl->idx];
+                float val = is_set ? ph->body_cur[sl->idx] : 0.0f;
+                label = sl->label;
+                use_compact_lbl = true;
+                if (!is_set)
+                    snprintf(val_txt, sizeof(val_txt), "Stock");
+                else if (sl->is_signed && val > 0.001f)
+                    snprintf(val_txt, sizeof(val_txt), "+%.2f", (double)val);
+                else
+                    snprintf(val_txt, sizeof(val_txt), "%.2f", (double)val);
+                if (is_sel) {
+                    is_slider = true;
+                    slider_frac = sl->is_signed
+                                      ? clampf_pa((val + 5.0f) / 10.0f, 0.0f, 1.0f)
+                                      : clampf_pa(val / 5.0f, 0.0f, 1.0f);
+                    tcol = "111216";
+                } else {
+                    pill_bg = is_set;
+                    pcol = 0x157443u;
+                    tcol = is_set ? "FFFFFF" : "A1A5B0";
+                }
+            }
+            break;
+        }
 
         case PHONE_PAGE_VIPATCH_HUB:
             if (r < vip_sub_cnt) {
@@ -1326,7 +1602,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 case VIP_ITEM_FIRST_PERSON:
                     label = "First Person";
                     pill_bg = true;
-                    snprintf(val_txt, sizeof(val_txt), "Tog");
+                    snprintf(val_txt, sizeof(val_txt), "Toggle");
                     pcol = is_sel ? 0x111216u : 0x2C2E38u;
                     tcol = "F5F5F7";
                     break;
@@ -1334,7 +1610,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                     label = "Freecam";
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "%s", vp->freecam_on ? "On" : "Off");
-                    pcol = vp->freecam_on ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                    pcol = vp->freecam_on ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                     tcol = vp->freecam_on ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
                     break;
                 case VIP_ITEM_FREECAM_SPEED:
@@ -1347,7 +1623,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 case VIP_ITEM_NO_CLOTHING:
                     label = "No Clothing";
                     pill_bg = true;
-                    snprintf(val_txt, sizeof(val_txt), "Tog");
+                    snprintf(val_txt, sizeof(val_txt), "Toggle");
                     pcol = is_sel ? 0x111216u : 0x2C2E38u;
                     tcol = "F5F5F7";
                     break;
@@ -1382,17 +1658,17 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                     if (it == VIP_ITEM_GYRO)                { label = "Gyro Aim";         bit = VIPF_GYRO; }
                     else if (it == VIP_ITEM_NO_VIGNETTE)    { label = "No Vignette";      bit = VIPF_NO_VIGNETTE; }
                     else if (it == VIP_ITEM_NO_DARK_EDGES)  { label = "No Dark Edges";    bit = VIPF_NO_DARK_EDGES; }
-                    else if (it == VIP_ITEM_NO_DOF)         { label = "No Depth of Fld";  bit = VIPF_NO_DOF; }
+                    else if (it == VIP_ITEM_NO_DOF)         { label = "No Depth of Field";  bit = VIPF_NO_DOF; }
                     else if (it == VIP_ITEM_NO_LENS_FLARE)  { label = "No Lens Flare";    bit = VIPF_NO_LENS_FLARE; }
                     else if (it == VIP_ITEM_NO_MOTION_BLUR) { label = "No Motion Blur";   bit = VIPF_NO_MOTION_BLUR; }
                     else if (it == VIP_ITEM_NO_BLOOM)       { label = "No Bloom";         bit = VIPF_NO_BLOOM; }
-                    else if (it == VIP_ITEM_NO_CAM_SHAKE)   { label = "No Cam Shake";     bit = VIPF_NO_CAM_SHAKE; }
+                    else if (it == VIP_ITEM_NO_CAM_SHAKE)   { label = "No Camera Shake";     bit = VIPF_NO_CAM_SHAKE; }
                     else if (it == VIP_ITEM_GORE_DEAD)      { label = "Gore Dead Bodies"; bit = VIPF_GORE_DEAD; }
                     else                                    { label = "Uncensored";       bit = VIPF_UNCENSORED; }
                     bool on = (vp->active_mask & bit) != 0u;
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "%s", on ? "On" : "Off");
-                    pcol = on ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                    pcol = on ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                     tcol = on ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
                     break;
                 }
@@ -1401,7 +1677,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "%s",
                              vp->ultrawide == 2u ? "32:9" : (vp->ultrawide == 1u ? "21:9" : "Off"));
-                    pcol = vp->ultrawide ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                    pcol = vp->ultrawide ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                     tcol = vp->ultrawide ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
                     break;
                 case VIP_ITEM_FPS_INFO:
@@ -1413,21 +1689,21 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                         snprintf(val_txt, sizeof(val_txt), "%s", (vp->installed_mask & VIPF_120HZ) ? "40/120" : "40 FPS");
                     else
                         snprintf(val_txt, sizeof(val_txt), "120 Hz");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case VIP_ITEM_RESOLUTION:
                     label = "Resolution";
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "%s", (vp->installed_mask & VIPF_1080P) ? "1080p" : "720p");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case VIP_ITEM_PRO_PRESET:
                     label = "PS5 Pro Preset";
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "%s", (vp->installed_mask & VIPF_PRO_TAA) ? "TAA" : "PSSR");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case VIP_ITEM_MANDY:
@@ -1439,7 +1715,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                             (it == VIP_ITEM_CLOSE_FIX)    ? "Close Game Fix" : "Hidden Settings";
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "On");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case VIP_ITEM_DISMEMBER:
@@ -1453,14 +1729,14 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                     label = (vp->installed_mask & VIPF_WEATHER_CLASSIC) ? "Weather Classic" : "Weather Fix";
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "On");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case VIP_ITEM_CF_PRESET:
                     label = addons_vipatch_cf_name(vp->cf_preset);
                     pill_bg = true;
                     snprintf(val_txt, sizeof(val_txt), "%u/%d", vp->cf_preset, VIPATCH_CF_COUNT - 1);
-                    pcol = vp->cf_preset ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                    pcol = vp->cf_preset ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                     tcol = vp->cf_preset ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
                     break;
                 case VIP_ITEM_CF_STRENGTH:
@@ -1486,7 +1762,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 case PS5P_ITEM_FPS_COUNTER:
                     label = "FPS Counter";
                     snprintf(val_txt, sizeof(val_txt), "%s", pp->fps_counter_visible ? "On" : "Off");
-                    pcol = pp->fps_counter_visible ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                    pcol = pp->fps_counter_visible ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                     tcol = pp->fps_counter_visible ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
                     break;
                 case PS5P_ITEM_ALL_WEAPONS:
@@ -1498,20 +1774,20 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 case PS5P_ITEM_NEVER_DIE:
                     label = (pp->installed_mask & PS5PF_NEVER_DIE_ARMOR) ? "Armor + Never Die" : "Never Die";
                     snprintf(val_txt, sizeof(val_txt),
-                             (pp->installed_mask & PS5PF_NEVER_DIE_TOG) ? "Tog" : "Run");
+                             (pp->installed_mask & PS5PF_NEVER_DIE_TOG) ? "Toggle" : "Run");
                     pcol = is_sel ? 0x111216u : 0x2C2E38u;
                     tcol = "F5F5F7";
                     break;
                 case PS5P_ITEM_STORY_CHEATS:
                     label = "Mission AutoSaves";
                     snprintf(val_txt, sizeof(val_txt), "On");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case PS5P_ITEM_CLOSE_FIX:
                     label = "Close Game Fix";
                     snprintf(val_txt, sizeof(val_txt), "On");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 case PS5P_ITEM_FPS_PRESET:
@@ -1519,7 +1795,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                     snprintf(val_txt, sizeof(val_txt), "%s",
                              (pp->installed_mask & PS5PF_FPS_60) ? "60 FPS" :
                              (pp->installed_mask & PS5PF_FPS_40) ? "40 FPS" : "30 FPS");
-                    pcol = 0x2FB350u;
+                    pcol = 0x157443u;
                     tcol = "FFFFFF";
                     break;
                 default:
@@ -1533,13 +1809,13 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             if (r == 0) {
                 label = "AutoSave Guard";
                 snprintf(val_txt, sizeof(val_txt), "%s", in->save_guard_enabled ? "On" : "Off");
-                pcol = in->save_guard_enabled ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                pcol = in->save_guard_enabled ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = in->save_guard_enabled ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
             } else {
                 label = "Unlock All Cheats";
                 use_compact_lbl = true;
                 snprintf(val_txt, sizeof(val_txt), "%s", in->cheat_unlock_enabled ? "On" : "Off");
-                pcol = in->cheat_unlock_enabled ? 0x2FB350u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
+                pcol = in->cheat_unlock_enabled ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = in->cheat_unlock_enabled ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
             }
             break;
@@ -1550,8 +1826,21 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
 
         // Slots 10..14: Row label
         float ly = is_slider ? (ry + 12.0f) : (ry + 33.0f);
-        int lsize = use_compact_lbl ? 32 : 34;
-        set_text(&slots[10 + v], sx + 18.0f, ly, 294.0f, 54.0f, fid, "left",
+        int lsize = label_size > 0 ? label_size : (use_compact_lbl ? 32 : 34);
+        // Long catalog names must fit the single-line Scaleform field. Leave a
+        // separate gutter for state so a section always keeps its count and arrow.
+        size_t len = strlen(label);
+        int fit = len >= 20 ? 25 : len >= 18 ? 27 : len >= 16 ? 29 : len >= 14 ? 32 : 34;
+        if (lsize > fit) lsize = fit;
+        float inset = 0.0f;
+        if (light >= 0 && circles) {
+            set_circle(&circles[lights++], sx + 15.0f, ry + 49.0f, 15.0f, 17.0f,
+                       light ? LIGHT_ON : LIGHT_OFF, 1.0f);
+            inset = 24.0f;
+            if (len >= 13 && lsize > 30) lsize = 30;
+        }
+        ly += (34 - lsize) * 0.55f;
+        set_text(&slots[10 + v], sx + 18.0f + inset, ly, 294.0f - inset, 54.0f, fid, "left",
                  lsize, lcol, label, false, 0u, 1.0f);
 
         // Slots 15..19: Right-side value pill or slider readout + Slots 20..25: slider track/fill
@@ -1568,10 +1857,13 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 slider_slot++;
             }
         } else {
-            set_text(&slots[15 + v], sx + 326.0f, ry + 26.0f, 114.0f, 62.0f, fid, "center", 30,
+            int value_size = strlen(val_txt) >= 6 ? 26 : 30;
+            set_text(&slots[15 + v], sx + 326.0f, ry + 26.0f, 114.0f, 62.0f, fid, "center", value_size,
                      tcol, val_txt, pill_bg, pcol, 1.0f);
         }
     }
+
+    if (out_circle_count) *out_circle_count = lights;
 
     // Slots 26..27: Scrollbar when rows > 5.
     if (row_count > PHONE_VISIBLE_ROWS) {
@@ -1588,17 +1880,56 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
 
     // Slot 29: Live status / telemetry strip.
     char tele[96];
-    if (is_flying_page(page) && in->addons.fly.detected) {
+    bool flight_needed = page == PHONE_PAGE_FLY_CONTROLS && sel == 1 &&
+        !in->addons.fly.cruise_active && (!flight_active || !in->addons.fly.in_vehicle || in->addons.fly.on_wheels);
+    bool info_only = (page == PHONE_PAGE_VIPATCH_SUB && sel < vip_item_cnt &&
+                      addons_vipatch_item_is_info(&in->addons.vip, vip_items[sel])) ||
+                     (page == PHONE_PAGE_PS5PATCHES && sel < ps5p_cnt && ps5p_items[sel] >= PS5P_ITEM_STORY_CHEATS);
+    if (stats_busy) {
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 27,
+                 "F59E0B", "Updating both characters...", true, 0x16171Du, 1.0f);
+    } else if (stats_row && !is_busy) {
+        bool done = app->feedback_cheat_id == PHONE_FEEDBACK_ID_MAX_STATS &&
+                    in->now_us < app->feedback_until_us && !app->stats_confirm_until_us;
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
+                 done ? "34C759" : "FFBE62", done ? "Save to keep your new stats" :
+                 "Sets both players to Low weight", true, 0x16171Du, 1.0f);
+    } else if (info_only) {
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
+                 "D1D5DB", "Installed at game start", true, 0x16171Du, 1.0f);
+    } else if (flight_needed) {
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
+                 "FFBE62", "Take off to use cruise control", true, 0x16171Du, 1.0f);
+    } else if (is_flying_page(page) && in->addons.fly.detected) {
         snprintf(tele, sizeof(tele), "%.0f km/h  |  Alt %.0fm",
                  in->addons.fly.speed_mps * 3.6f, in->addons.fly.altitude_m);
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 30,
                  "E5E7EB", tele, true, 0x16171Du, 1.0f);
+    } else if (is_physique_page(page) && in->addons.phys.detected) {
+        if (!in->addons.phys.heap_scanned || in->addons.phys.float_slots == 0u) {
+            snprintf(tele, sizeof(tele), "Load save to scan body pool");
+            set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
+                     "F59E0B", tele, true, 0x16171Du, 1.0f);
+        } else if (page == PHONE_PAGE_PHYSIQUE_HUB && sel < 2) {
+            snprintf(tele, sizeof(tele), "Current %s: %s", sel ? "muscle" : "fat",
+                     sel ? in->addons.phys.muscle_tier : in->addons.phys.fat_tier);
+            set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
+                     "D1D5DB", tele, true, 0x16171Du, 1.0f);
+        } else {
+            snprintf(tele, sizeof(tele), "Change outfit in Wardrobe to apply");
+            set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 24,
+                     "34C759", tele, true, 0x16171Du, 1.0f);
+        }
     } else if (in->busy_vehicle_id != VEHICLE_ID_NONE) {
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 28,
                  "F59E0B", "Spawning Vehicle...", true, 0x16171Du, 1.0f);
     } else if (in->busy_cheat_id != VCHEAT_ID_NONE) {
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 28,
                  "F59E0B", "Entering Cheat Code...", true, 0x16171Du, 1.0f);
+    } else if (page == PHONE_PAGE_SETTINGS) {
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 25,
+                 "D1D5DB", sel ? "Unlocks codes for this session" : "Clears the cheat save block",
+                 true, 0x16171Du, 1.0f);
     } else if (in->save_guard_enabled && in->cheat_unlock_enabled) {
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
                  "34C759", "Save Guard ON  |  Cheats Unlocked", true, 0x16171Du, 1.0f);
@@ -1621,12 +1952,23 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
     const char *hint = "X Select   O Back";
     if (page == PHONE_PAGE_ROOT)
         hint = "X Open   O Close";
+    else if (info_only || flight_needed)
+        hint = "O Back";
+    else if (app->stats_confirm_until_us)
+        hint = "X Confirm   O Cancel";
+    else if (stats_row)
+        hint = "X Review   O Back";
+    else if (page == PHONE_PAGE_VEHICLES_HUB)
+        hint = row_count > PHONE_VISIBLE_ROWS ? "X Open   L/R Page   O Back" : "X Open   O Back";
+    else if (page == PHONE_PAGE_CHEAT_CAT && row_count > PHONE_VISIBLE_ROWS)
+        hint = "X Use   L/R Page   O Back";
     else if (page == PHONE_PAGE_SETTINGS || page == PHONE_PAGE_FLY_CONTROLS)
         hint = "X / L-R Toggle   O Back";
-    else if (page == PHONE_PAGE_FLY_TUNING || page == PHONE_PAGE_DIRECT_CF || page == PHONE_PAGE_VIPATCH_SUB)
+    else if (page == PHONE_PAGE_FLY_TUNING || page == PHONE_PAGE_DIRECT_CF ||
+             page == PHONE_PAGE_VIPATCH_SUB || page == PHONE_PAGE_PHYS_ZONE)
         hint = "X Select   L/R Adjust   O Back";
     else if (page == PHONE_PAGE_VEH_CAT)
-        hint = "X Spawn   O Back";
+        hint = row_count > PHONE_VISIBLE_ROWS ? "X Spawn   L/R Page   O Back" : "X Spawn   O Back";
     else if (page == PHONE_PAGE_CHEAT_CAT)
         hint = "X Activate   O Back";
     set_text(&slots[30], sx, 896.0f, sw, 62.0f, fid, "center", 26,

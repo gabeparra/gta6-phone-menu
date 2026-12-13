@@ -62,6 +62,36 @@ static void test_flying_cars_json_parser(void)
     EXPECT(!addons_parse_flying_cars_json(NULL, &bad), "NULL JSON rejected");
 }
 
+static void test_bad_status_and_reconnect(void)
+{
+    FlyingCarsAddon fly;
+    PhysiqueAddon phys;
+    unsigned misses = 0;
+    EXPECT(!addons_poll_expired(&misses, false) && !addons_poll_expired(&misses, false), "keep page on a brief gap");
+    EXPECT(!addons_poll_expired(&misses, true) && !misses, "good poll cancels the gap");
+    EXPECT(!addons_poll_expired(&misses, false) && !addons_poll_expired(&misses, false) &&
+           addons_poll_expired(&misses, false), "offline on the third consecutive miss");
+    const char *bad[] = {
+        "{\"source\":\"standalone-runway\",\"enabled\":true,\"lift\":1,\"thrust\":1,\"drag\":1}",
+        "{\"source\":\"gta6-ps5\",\"enabled\":truex,\"lift\":1,\"thrust\":1,\"drag\":1}",
+        "{\"source\":\"gta6-ps5\",\"enabled\":false,\"lift\":NaN,\"thrust\":1,\"drag\":1}",
+        "{\"source\":\"gta6-ps5\",\"enabled\":true,\"lift\":1,\"thrust\":9,\"drag\":1}",
+        "{\"source\":\"gta6-ps5\",\"enabled\":true,\"lift\":1,\"thrust\":1,\"drag\":1"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+        EXPECT(!addons_parse_flying_cars_json(bad[i], &fly) && !fly.detected, "bad flight status %zu", i);
+    EXPECT(!addons_parse_physique_json("{\"mod\":\"gta6-physique\",\"body\":{\"biceps\":1e80}}", &phys) &&
+           !phys.detected, "infinite slider rejected");
+    EXPECT(!addons_parse_physique_json("{\"mod\":\"gta6-physique\",\"body\":{\"biceps\":-1}}", &phys),
+           "unsigned slider cannot be negative");
+    EXPECT(addons_parse_physique_json("{\"mod\":\"gta6-physique\",\"active_tier\":\"<bad>\","
+                                     "\"body_float_count\":4294967296}", &phys) &&
+           !strcmp(phys.muscle_tier, "stock") && !phys.float_slots, "reject markup and oversized counts");
+    EXPECT(addons_physique_write_ok("{\"written\":0,\"unchanged\":5,\"failed\":0}") &&
+           !addons_physique_write_ok("{\"failed\":1}") && !addons_physique_write_ok("{}"),
+           "require positive confirmation even on HTTP 200");
+}
+
 static void test_vipatch_dynamic_v16_vs_v19(void)
 {
     // v1.6 install (no OWNTOG, no Freecam, no Color Filter, no Gore/Dismemberment)
@@ -360,6 +390,8 @@ static void test_probe_vipatch_v16_all_toggles(void)
            addons_vipatch_item_is_info(&v, VIP_ITEM_RESOLUTION) &&
            addons_vipatch_item_is_info(&v, VIP_ITEM_CLOSE_FIX), "boot-time rows must be status only");
 
+    EXPECT(addons_vipatch_item_is_info(&v, VIP_ITEM_NO_VIGNETTE) &&
+           addons_vipatch_item_is_info(&v, VIP_ITEM_UNCENSORED), "legacy boot settings are read-only");
     // Close game fix and 40 FPS are VI-Patch's here: nothing left for the EizoVoid page.
     EXPECT(p.installed_mask == (PS5PF_CLOSE_FIX | PS5PF_FPS_40) && !p.detected,
            "shared signatures belong to VI-Patch (mask 0x%x det %d)", (unsigned)p.installed_mask, (int)p.detected);
@@ -377,6 +409,16 @@ static void test_probe_vipatch_v16_all_toggles(void)
     EXPECT((v.installed_mask & (VIPF_PRO_TAA | VIPF_PRO_PSSR)) == VIPF_PRO_TAA, "TAA preset line");
     EXPECT(v.ultrawide == 2u, "ultrawide cave aspect 3.5555 must decode as 32:9");
     EXPECT((v.installed_mask & (VIPF_WEATHER_FIX | VIPF_WEATHER_CLASSIC)) == VIPF_WEATHER_FIX, "Weather fix 3.3");
+
+    img_put(&im, 0x09EC9960, "A29E6124");
+    addons_probe_vipatch(img_read, &im, UINT64_C(0x400000), &v);
+    EXPECT(!v.has_owntog_cf, "a stray filter title does not enable live settings");
+    img_put(&im, 0x09ECA1C0, "24008B8B");
+    img_put(&im, 0x0E7C7D08, "00000000");
+    addons_probe_vipatch(img_read, &im, UINT64_C(0x400000), &v);
+    EXPECT(v.has_owntog_cf && (v.installed_mask & VIPF_NO_DOF) && !(v.active_mask & VIPF_NO_DOF),
+           "live off state takes precedence over an installed signature");
+    EXPECT(!addons_vipatch_item_is_info(&v, VIP_ITEM_NO_VIGNETTE), "live setting can be toggled");
 }
 
 static void test_probe_eizovoid_attribution(void)
@@ -563,9 +605,155 @@ static void test_loopback_http_roundtrip(void)
     phone_http_close(&srv);
 }
 
+static void test_physique_addon_and_ui(void)
+{
+    const char *phys_json =
+        "{\"mod\":\"gta6-physique\",\"version\":\"0.4.0\",\"title_id\":\"PPSA38500\",\"game_version\":\"01.002.001\","
+        "\"attached\":true,\"pid\":42,\"eboot_base\":\"0x400000\","
+        "\"catalog_scanned\":true,\"catalog_matches\":100,\"catalog_eligible\":226,"
+        "\"heap_scanned\":true,\"heap_complete\":true,\"heap_next_addr\":\"0x0\","
+        "\"heap_mb_scanned\":16.0,\"heap_clusters\":109,\"heap_verified_clusters\":109,"
+        "\"heap_preset_matches\":5,\"muscle_float_count\":5500,\"body_float_count\":5500,"
+        "\"preset_mode\":\"buff\",\"active_tier\":\"hulk\",\"muscle_mode\":\"tier\","
+        "\"fat_tier\":\"heavy\",\"fat_mode\":\"tier\",\"muscle_scale\":1,\"muscle_value\":null,"
+        "\"muscles\":{\"back\":2.2,\"belly\":0,\"butt\":1,\"calf\":1.6,\"chest\":2,\"forearm\":2,"
+        "\"hip\":0.45,\"muffin\":0,\"neck\":1.6,\"shoulder\":2.2,\"thigh\":1.8,\"upperarm\":2,"
+        "\"biceps\":2.5,\"triceps\":2.2},"
+        "\"body\":{\"chest_fat\":1,\"chest_muscle\":2,\"breast_size\":-0.5,\"breast_height\":null,"
+        "\"breast_spacing\":null,\"breast_round\":null,\"cleavage\":null,\"chest_height\":null,"
+        "\"belly_fat\":1.6,\"belly_muscle\":0,\"belly_round\":0.3,\"love_handles\":1.15,"
+        "\"love_handles_muscle\":0,\"hip_fat\":1.35,\"hip_muscle\":0.45,\"hip_width\":0.8,"
+        "\"hip_height\":null,\"butt_fat\":1.5,\"butt_muscle\":1,\"butt_size\":0.3,"
+        "\"thigh_fat\":1.45,\"thigh_muscle\":1.8,\"calf_fat\":0.7,\"calf_muscle\":1.6,"
+        "\"shoulder_fat\":0.75,\"shoulder_muscle\":2.2,\"upper_arm_fat\":0.7,\"upper_arm_muscle\":2,"
+        "\"biceps\":2.5,\"triceps\":2.2,\"forearm_fat\":0.6,\"forearm_muscle\":2,"
+        "\"back_fat\":1.05,\"back_muscle\":2.2,\"neck_fat\":0.95,\"neck_muscle\":1.6},"
+        "\"autoscan\":{\"ran\":true,\"catalog_ok\":true,\"heap_ran\":true,\"fallback_used\":false,"
+        "\"verified_clusters\":109,\"float_slots\":5500,\"elapsed_ms\":460},"
+        "\"muscle_float_modified\":1500,\"body_float_modified\":1800,\"modified_entries\":3526,\"stale_entries\":0}\n";
+
+    PhysiqueAddon ph;
+    EXPECT(addons_parse_physique_json(phys_json, &ph), "should parse real gta6-physique v0.4.0 JSON");
+    EXPECT(ph.detected && ph.attached && ph.heap_scanned, "core physique flags");
+    EXPECT(ph.verified_clusters == 109u && ph.float_slots == 5500u && ph.modified_entries == 3526u,
+           "physique counts");
+    EXPECT(strcmp(ph.preset_mode, "buff") == 0 && strcmp(ph.muscle_tier, "hulk") == 0 &&
+           strcmp(ph.fat_tier, "heavy") == 0, "physique tier strings");
+    EXPECT(ph.body_set[0] && fabsf(ph.body_cur[0] - 1.0f) < 0.01f, "chest_fat=1.0");
+    EXPECT(ph.body_set[2] && fabsf(ph.body_cur[2] - (-0.5f)) < 0.01f, "breast_size=-0.5");
+    EXPECT(!ph.body_set[3], "breast_height=null must stay unset");
+    EXPECT(ph.body_set[8] && fabsf(ph.body_cur[8] - 1.6f) < 0.01f, "belly_fat=1.6");
+    EXPECT(ph.body_set[15] && fabsf(ph.body_cur[15] - 0.8f) < 0.01f, "hip_width=0.8");
+
+    // Verify all 6 zones cover all 36 sliders cleanly.
+    int total = 0;
+    for (int z = 0; z < PHYS_ZONE_COUNT; ++z) {
+        int c = addons_phys_zone_count(z);
+        EXPECT(c >= 4 && c <= 8, "zone %d count %d", z, c);
+        for (int r = 0; r < c; ++r) {
+            const PhysiqueSlider *sl = addons_phys_zone_slider(z, r);
+            EXPECT(sl != NULL && sl->zone == (uint8_t)z && sl->key[0] != '\0', "slider z=%d r=%d", z, r);
+        }
+        total += c;
+    }
+    EXPECT(total == PHYS_SLIDER_COUNT && total == 36, "total sliders across zones=%d", total);
+
+    // Reject non-physique JSON
+    PhysiqueAddon bad;
+    EXPECT(!addons_parse_physique_json("{\"mod\":\"gta6-phone-menu\"}\n", &bad) && !bad.detected,
+           "non-physique JSON must be rejected");
+
+    // Walk Add-Ons -> Physique -> Fat Presets, Body Sliders -> Chest, and check commands + UI build
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in;
+    memset(&in, 0, sizeof(in));
+    in.phone_open = true;
+    in.on_home_screen = true;
+    in.native_selected_app = PHONE_HIJACK_APP_IDX;
+    in.now_us = 1000000u;
+    addons_init(&in.addons);
+    in.addons.phys = ph;
+
+    AddonHubItem hub[4];
+    EXPECT(addons_hub_list(&in.addons, hub) == 1 && hub[0] == ADDON_HUB_PHYSIQUE,
+           "Physique should appear in Add-Ons hub");
+
+    app.phone_open = true;
+    app.app_open = true;
+    app.depth = 2;
+    app.stack[0].page = PHONE_PAGE_ROOT;
+    app.stack[1].page = PHONE_PAGE_ADDONS_HUB;
+    app.stack[1].selected_row = 0;
+
+    // Cross on Add-Ons[0] -> Physique Hub
+    in.buttons = GAME_PAD_CROSS;
+    in.now_us += 100000u;
+    PhoneAppOutput out = phone_app_step(&app, &in);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_PHYSIQUE_HUB, "should open Physique Hub");
+
+    // Release Cross, then Cross on row 0 (Fat Presets)
+    in.buttons = 0u;
+    in.now_us += 100000u;
+    phone_app_step(&app, &in);
+    in.buttons = GAME_PAD_CROSS;
+    in.now_us += 100000u;
+    phone_app_step(&app, &in);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_PHYS_FAT, "should open Fat Presets");
+
+    // Down to Ultra (row 6), Cross -> emits PHYS_CMD_FAT_TIER idx=6
+    in.buttons = 0u;
+    in.now_us += 100000u;
+    phone_app_step(&app, &in);
+    app.stack[app.depth - 1].selected_row = 6;
+    in.buttons = GAME_PAD_CROSS;
+    in.now_us += 100000u;
+    out = phone_app_step(&app, &in);
+    EXPECT((out.actions & PHONE_ACT_PHYSIQUE_CMD) != 0u &&
+           out.phys_cmd == PHYS_CMD_FAT_TIER && out.phys_idx == 6,
+           "Cross on Ultra should emit PHYS_CMD_FAT_TIER idx=6");
+
+    // Jump into Chest zone (depth 5!) and verify signed slider Left/Right + UI build
+    app.depth = 5;
+    app.stack[2].page = PHONE_PAGE_PHYSIQUE_HUB;
+    app.stack[3].page = PHONE_PAGE_PHYS_SLIDERS_HUB;
+    app.stack[4].page = PHONE_PAGE_PHYS_ZONE;
+    app.stack[4].param = 0; // Chest
+    app.stack[4].selected_row = 2; // breast_size (signed, currently -0.5)
+    in.buttons = 0u;
+    in.now_us += 100000u;
+    phone_app_step(&app, &in);
+
+    in.buttons = GAME_PAD_LEFT;
+    in.now_us += 100000u;
+    out = phone_app_step(&app, &in);
+    EXPECT((out.actions & PHONE_ACT_PHYSIQUE_CMD) != 0u &&
+           out.phys_cmd == PHYS_CMD_BODY_SLIDER && out.phys_idx == 2 &&
+           fabsf(out.phys_val - (-0.75f)) < 0.01f,
+           "Left on breast_size (-0.5) should emit -0.75, got %.2f", (double)out.phys_val);
+
+    // Build UI on PHONE_PAGE_PHYS_ZONE and verify slots fit cleanly
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiPoly polys[CAVE_UI_MAX_POLYS];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t nc = 0, np = 0;
+    uint32_t ns = phone_app_build_ui(&app, &in, circles, &nc, polys, &np, slots);
+    EXPECT(ns == 31u && strstr(slots[29].html, "Wardrobe") != NULL,
+           "Physique zone UI should render cleanly with Wardrobe hint");
+
+    // Disconnect physique -> auto-unwind back to Root
+    in.addons.phys.detected = false;
+    in.buttons = 0u;
+    in.now_us += 100000u;
+    phone_app_step(&app, &in);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_ROOT, "should auto-unwind when physique disconnects");
+}
+
 int main(void)
 {
     test_flying_cars_json_parser();
+    test_bad_status_and_reconnect();
+    test_physique_addon_and_ui();
     test_vipatch_dynamic_v16_vs_v19();
     test_probe_vanilla_game_detects_nothing();
     test_probe_vipatch_v16_defaults();

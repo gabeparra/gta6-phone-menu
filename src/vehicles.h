@@ -5,18 +5,16 @@
 #include <stdint.h>
 
 #define VEHICLE_ID_NONE UINT16_C(0)
-#define VEHICLE_CAT_COUNT 11
-#define VEHICLE_AIRCRAFT_CAT 7
-#define VEHICLE_TOTAL_COUNT 254
 
 typedef struct {
-    uint16_t id;        // 1..254
-    uint8_t cat;        // 0..10
+    uint16_t id;        // One-based menu position, also used by HTTP.
+    uint8_t cat;
     uint8_t is_aircraft;
-    uint64_t hash;      // 64-bit MurmurHash3 model archetype hash
+    uint64_t hash;
     const char *name;
 } VehicleEntry;
 
+int vehicle_count(void);
 int vehicle_cat_count(void);
 const char *vehicle_cat_name(int cat);
 int vehicle_cat_item_count(int cat);
