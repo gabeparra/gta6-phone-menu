@@ -82,6 +82,8 @@ Open **Add-Ons → Physique**. The menu shows seven fat presets, five muscle pre
 
 <a href="screenshots/physique.png"><img src="screenshots/physique.png" alt="Physique with counts and status lights" width="320"></a>
 
+Thanks to **[sweetbellly](https://github.com/sweetbellly)** for [Heavy Weight](https://github.com/sweetbellly/heavy-weight-kerosene), the Kerosene mod that inspired **Fat Presets**. On PS5, Physique lets you choose six presets or return to Stock. [Body control credits](../NOTICES.md#physique)
+
 | **Fat Presets · Stock to Heavy** | **Fat Presets · Soft to Ultra** | **Muscle Presets** |
 |:---:|:---:|:---:|
 | <a href="screenshots/fat-presets.png"><img src="screenshots/fat-presets.png" alt="Fat Presets · Stock to Heavy" width="232"></a> | <a href="screenshots/fat-presets-more.png"><img src="screenshots/fat-presets-more.png" alt="Fat Presets · Soft to Ultra" width="232"></a> | <a href="screenshots/muscle-presets.png"><img src="screenshots/muscle-presets.png" alt="Muscle Presets" width="232"></a> |

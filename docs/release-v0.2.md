@@ -48,7 +48,9 @@ I'm looking for **Xbox Series X|S** testers and people with **other PS5 title ID
 
 This project isn't affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Sony Interactive Entertainment or Microsoft. Game artwork and trademarks belong to their respective owners.
 
-Thanks to voidgrain, XeMo, ZiZc3, Eizovoid, OpenLeonidaLoader, ragetools and the PS5 SDK contributors for sharing their research and tools. The wand uses Lucide's ISC-licensed icon. [Full credits and notices](https://github.com/gabeparra/gta6-phone-menu/blob/v0.2/NOTICES.md)
+Special thanks to **[sweetbellly](https://github.com/sweetbellly)** for creating [Heavy Weight](https://github.com/sweetbellly/heavy-weight-kerosene) for Kerosene. Their work on Jason and Lucia's weight stages inspired **Add-Ons → Physique → Fat Presets** on PS5. Thanks to KLVS and Z-ROX, Modmee, ACDevkit and the Kerosene contributors, and holdmysocks for the body control research and tools.
+
+Thanks to voidgrain, XeMo, ZiZc3, Eizovoid, OpenLeonidaLoader, ragetools and the PS5 SDK contributors for sharing their research and tools. The wand uses Lucide's ISC-licensed icon. [Full credits and notices](https://github.com/gabeparra/gta6-phone-menu/blob/main/NOTICES.md)
 
 My original source files are [MIT licensed](https://github.com/gabeparra/gta6-phone-menu/blob/v0.2/LICENSE). The ELF statically links `crt1.o` from [ps5-payload-dev/sdk v0.50](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50). The runtime uses GPL version 3 or later. The combined program is distributed under [GPLv3](https://github.com/gabeparra/gta6-phone-menu/blob/v0.2/COPYING.GPLv3) with matching Corresponding Source.
 

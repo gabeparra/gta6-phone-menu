@@ -106,7 +106,7 @@ The numeric IDs for HTTP commands changed in v0.2. [Find a model and its new ID]
 When the menu detects a companion, **Add-Ons** appears at the top of Cheats. Open **Add-Ons → Flying Cars** for flight settings or pick another detected mod. Without add-ons, the list starts with Instant Cheats.
 
 - **[Flying Cars](https://github.com/gabeparra/gta6-flying-cars)** adds Flight Controls, Flight Tuning, four presets and a live speed and altitude readout. Cruise control needs an airborne vehicle.
-- **Physique** (`gta6-physique`) adds seven fat presets, five muscle presets, 36 body sliders in six groups, Jason's Buff Tag and a reset option. Load a save first. Change outfits in the wardrobe to see body changes. This is separate from the built-in stat option.
+- **Physique** (`gta6-physique`) adds seven fat presets, five muscle presets, 36 body sliders in six groups, Jason's Buff Tag and a reset option. [Heavy Weight by sweetbellly](https://github.com/sweetbellly/heavy-weight-kerosene) inspired the **Fat Presets** page. Load a save first. Change outfits in the wardrobe to see body changes. This is separate from the built-in stat option.
 - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** shows the camera, display, world and filter settings available in your build. Most v1.6 settings are fixed at startup. Change those in `/data/vi-patch/vipatch.txt`. Versions with live settings expose more controls on the phone.
 - **[GTA VI PS5 Patches](https://github.com/Eizovoid/gta-vi-ps5-patches)** shows detected options such as the FPS counter, All Weapons, Never Die and story cheats. Frame rate and Close Game Fix appear only once when VI-Patch provides the same patches.
 
@@ -171,8 +171,10 @@ Flying Cars and Physique use loopback ports `9136` and `9138`. Patch masks are d
 
 This project isn't affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Sony Interactive Entertainment or Microsoft. Game artwork and trademarks belong to their respective owners.
 
-Thanks to the people who shared their PS5 research, tools and mods. Their work made this possible.
+Thanks to the people who shared their research, tools and mods. Their work made this possible.
 
+- **[sweetbellly](https://github.com/sweetbellly)** created [Heavy Weight](https://github.com/sweetbellly/heavy-weight-kerosene), which gives Jason and Lucia ten extra weight stages. That's what inspired the fat presets in Physique on PS5.
+- **KLVS and Z-ROX** mapped the body controls. [Modmee](https://github.com/Modmee/modmee-character-editor), [ACDevkit and the Kerosene contributors](https://github.com/ACDevkit/Kerosene) and [holdmysocks](https://github.com/holdmysocks/SixNG) shared the tools and research behind the [36 body sliders](NOTICES.md#physique).
 - [voidgrain/vice-suite](https://github.com/voidgrain/vice-suite) and [XeMo/basic-menu-src](https://github.com/insertwhatever/basic-menu-src) helped me understand the engine, game function offsets and vehicle spawning. The phone's [vehicle data and categories](NOTICES.md#vehicle-data) were built separately.
 - [ZiZc3/VI-Patch](https://github.com/ZiZc3/VI-Patch) shared memory access patterns, color filter locations and research on live settings.
 - [Eizovoid/gta-vi-ps5-patches](https://github.com/Eizovoid/gta-vi-ps5-patches) helped locate the save lock and made the patch integration possible.

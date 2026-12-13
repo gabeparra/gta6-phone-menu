@@ -59,6 +59,42 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
+## Physique
+
+Special thanks to **[sweetbellly](https://github.com/sweetbellly)** for creating [Heavy Weight](https://github.com/sweetbellly/heavy-weight-kerosene) for Kerosene. Their mod adds ten weight stages for Jason and Lucia and inspired **Fat Presets** on PS5.
+
+The phone sends your selection to the separate `gta6-physique` add-on. Physique defines six presets from Lean to Ultra. Stock restores the original values. The PS5 menu and add-on don't include Heavy Weight's code, preset files or face data.
+
+Thanks to **KLVS and Z-ROX** for mapping the game's body controls and to **Modmee** for building the [Modmee Character Editor](https://github.com/Modmee/modmee-character-editor) on that research. [Heavy Weight's credits](https://github.com/sweetbellly/heavy-weight-kerosene/blob/main/CREDITS.txt) explain how their work reached the mod.
+
+Physique and the phone use the 36 control IDs and six groups from [Kerosene's Body Shape menu](https://github.com/ACDevkit/Kerosene/blob/main/src/bodyshape.cpp) by ACDevkit and the Kerosene contributors. [SixNG by holdmysocks](https://github.com/holdmysocks/SixNG) helped identify the game's control names and inputs. [Save Garage by NotHGM](https://github.com/NotHGM/save-garage) documented Jason's presets, and [bemfavivaEC807E52's PS5 tools](https://github.com/bemfavivaEC807E52/gtavi-ps5-qol-payloads) documented the wardrobe catalog.
+
+### Kerosene license
+
+```text
+MIT License
+
+Copyright (c) 2026 ACDevkit and the Kerosene contributors (https://github.com/ACDevkit/Kerosene, https://kerosene.gg)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Research and thanks
 
 The PS5 modding community made this project possible. I'm grateful to everyone who documented the game, shared tools and tested their work.
