@@ -1,6 +1,7 @@
 #include "addons.h"
 #include "cave_ipc.h"
 #include "phone_app.h"
+#include "stream_trigger.h"
 #include "ps5_injector.h"
 #include "vanilla_cheats.h"
 #include "vehicles.h"
@@ -670,6 +671,270 @@ static void test_vipatch_v16_status_rows(void)
     EXPECT((mandy.actions & PHONE_ACT_VIPATCH_CMD) == 0u, "Mandy status row must not send a command");
 }
 
+static PhoneHomeSample grid_sample(int count, int selected)
+{
+    PhoneHomeSample sample = {.child_count = PHONE_FIRST_ICON + count, .home_index = 1};
+    for (int i = 0; i < count; ++i) {
+        sample.measured[i] = true;
+        float extra = i == selected ? 2.0f : 0.0f;
+        float side = (144.0f + 2 * extra) * 20.0f;
+        float *b = sample.bounds[i];
+        b[0] = (96.0f + (i % 4) * 176.0f - extra) * 20.0f;
+        b[1] = (488.4f + (i / 4) * 176.0f - extra) * 20.0f;
+        b[2] = b[0] + side;
+        b[3] = b[1] + side;
+    }
+    return sample;
+}
+
+static PhoneAppOutput step_home(PhoneApp *app, PhoneAppInput *in, PhoneHome *home,
+                                const PhoneHomeSample *sample, uint32_t buttons, uint64_t delta_us)
+{
+    in->now_us += delta_us;
+    in->on_home_screen = phone_home_update(home, sample, in->now_us);
+    in->stock_app_count = home->app_count;
+    in->native_selected_app = home->selected;
+    memcpy(in->hijack_box, home->box, sizeof(in->hijack_box));
+    in->buttons = buttons;
+    return phone_app_step(app, in);
+}
+
+static void test_changing_home_grid(void)
+{
+    PhoneHome home;
+    PhoneApp app;
+    PhoneAppInput in = make_base_input(1000000u);
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t discs;
+
+    phone_home_reset(&home);
+    phone_app_init(&app);
+    PhoneAppOutput out = step_home(&app, &in, &home, NULL, 0, 16667);
+    EXPECT(!app.on_home_screen && !out.pad_block_mask, "never infer home from a missing first sample");
+
+    // Native app count changes without a new phone movie. Exercise both directions.
+    const int sizes[] = {14, 13, 14, 15, 16, 13};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        PhoneHomeSample grid = grid_sample(sizes[i], PHONE_HIJACK_APP_IDX);
+        out = step_home(&app, &in, &home, &grid, 0, 33333);
+        uint32_t n = phone_app_build_ui(&app, &in, circles, &discs, NULL, NULL, slots);
+        EXPECT(app.on_home_screen && home.app_count == sizes[i] && app.icon_focused &&
+               out.hide_native_label && (out.pad_block_mask & GAME_PAD_CROSS) &&
+               discs == 3 && n == 1 && strstr(slots[0].html, "Cheats"),
+               "a %d-icon home grid must keep the focused wand and own Cross", sizes[i]);
+    }
+    PhoneHomeSample grid = grid_sample(13, PHONE_HIJACK_APP_IDX);
+    out = step_home(&app, &in, &home, &grid, GAME_PAD_CROSS, 16667);
+    EXPECT(app.app_open && out.actions == PHONE_ACT_OPENED, "Cross still opens Cheats after resize");
+    (void)step_home(&app, &in, &home, &grid, 0, 16667);
+    out = step_home(&app, &in, &home, &grid, GAME_PAD_CIRCLE, 16667);
+    EXPECT(out.actions == PHONE_ACT_CLOSED, "back to resized grid");
+
+    // A full-screen stock app appended after 13 icons also produces 37 children.
+    // An exact match with the original child count is insufficient evidence.
+    grid.child_count++;
+    grid.measured[13] = true;
+    grid.bounds[13][2] = 864.0f * 20.0f;
+    grid.bounds[13][3] = 1536.0f * 20.0f;
+    out = step_home(&app, &in, &home, &grid, 0, 16667);
+    EXPECT(!app.on_home_screen && !out.pad_block_mask && !out.hide_native_label,
+           "a real stock app takes over immediately");
+    (void)phone_app_build_ui(&app, &in, circles, &discs, NULL, NULL, slots);
+    EXPECT(!discs, "never draw the wand over a stock app");
+    out = step_home(&app, &in, &home, NULL, GAME_PAD_CROSS, 16667);
+    EXPECT(!app.app_open && !out.pad_block_mask, "no stale focus after another app took over");
+
+    grid = grid_sample(14, 4);
+    out = step_home(&app, &in, &home, &grid, 0, 16667);
+    EXPECT(app.on_home_screen && !app.icon_focused && !out.hide_native_label, "return to stock tile");
+    out = step_home(&app, &in, &home, &grid, GAME_PAD_CROSS, 16667);
+    EXPECT(!out.actions && !out.pad_block_mask, "other apps keep Cross");
+}
+
+static void test_home_after_pause_map(void)
+{
+    PhoneHome home;
+    PhoneApp app;
+    PhoneAppInput in = make_base_input(8000000u);
+    phone_home_reset(&home);
+    phone_app_init(&app);
+
+    // Observed after leaving the pause map on PS5. The same phone now
+    // has 38 children, 14 square icons and an empty display object at 37.
+    PhoneHomeSample grid = grid_sample(14, PHONE_HIJACK_APP_IDX);
+    (void)step_home(&app, &in, &home, &grid, 0, 16667);
+    in.pause_map = true;
+    PhoneAppOutput out = step_home(&app, &in, &home, &grid, GAME_PAD_CROSS, 16667);
+    EXPECT(app.on_home_screen && !out.actions && !out.pad_block_mask && out.hide_native_label,
+           "a still-selected wand under the pause map must yield Cross");
+    CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+    CaveUiPoly polygons[CAVE_UI_MAX_POLYS];
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    uint32_t nc, np;
+    PhoneHomeSample covered = grid_sample(14, -1);
+    covered.child_count = 38;
+    covered.measured[14] = true;
+    out = step_home(&app, &in, &home, &covered, GAME_PAD_CIRCLE | GAME_PAD_LEFT, 5000000);
+    uint32_t ns = phone_app_build_ui(&app, &in, circles, &nc, polygons, &np, slots);
+    EXPECT(!out.actions && !out.pad_block_mask && out.hide_native_label && app.icon_focused &&
+           nc == 3 && np > 0 && ns == 1 && strstr(slots[0].html, "Cheats"),
+           "the wand must stay drawn during the map fade without taking any input");
+    in.pause_map = false;
+    grid.child_count = 38;
+    grid.measured[14] = true;
+    out = step_home(&app, &in, &home, &grid, 0, 16667);
+    EXPECT(home.app_count == 14 && home.selected == 9 && app.icon_focused &&
+           out.hide_native_label && (out.pad_block_mask & GAME_PAD_CROSS),
+           "the zero-size child left by the pause map must not disable the wand");
+    ns = phone_app_build_ui(&app, &in, circles, &nc, polygons, &np, slots);
+    EXPECT(nc == 3 && np > 0 && ns == 1 && strstr(slots[0].html, "Cheats"),
+           "returning from the map must draw the wand and Cheats label");
+    out = step_home(&app, &in, &home, &grid, GAME_PAD_CROSS, 1000000);
+    EXPECT(out.actions == PHONE_ACT_OPENED && app.app_open, "Cross after visiting the map opens Cheats");
+
+    (void)step_home(&app, &in, &home, &grid, GAME_PAD_DOWN, 16667);
+    int row = phone_app_selected_row(&app);
+    in.pause_map = true;
+    out = step_home(&app, &in, &home, &covered, GAME_PAD_CIRCLE | GAME_PAD_UP, 500000);
+    ns = phone_app_build_ui(&app, &in, circles, &nc, polygons, &np, slots);
+    EXPECT(!out.pad_block_mask && !out.actions && app.app_open && ns > 1 && strstr(slots[3].html, "Cheats"),
+           "Cheats must stay painted behind the map without consuming its buttons");
+    in.pause_map = false;
+    out = step_home(&app, &in, &home, &grid, GAME_PAD_CIRCLE, 16667);
+    EXPECT(app.app_open && !out.actions && phone_app_selected_row(&app) == row,
+           "Circle held from the map must not back out of Cheats");
+
+    // A read failure also leaves zeroes in the buffer. Never guess the
+    // contents of an unknown child or skip past an actual stock panel.
+    phone_home_reset(&home);
+    grid.measured[14] = false;
+    EXPECT(!phone_home_update(&home, &grid, in.now_us), "an unread child is not an empty map item");
+    grid.measured[14] = true;
+    grid.child_count++;
+    grid.measured[15] = true;
+    EXPECT(phone_home_update(&home, &grid, in.now_us) && home.app_count == 14,
+           "repeated empty map children must not become app slots");
+    grid.bounds[14][2] = 864 * 20;
+    grid.bounds[14][3] = 1536 * 20;
+    EXPECT(!phone_home_update(&home, &grid, in.now_us), "empty child must not hide a real panel");
+    grid = grid_sample(CAVE_UI_MAX_STOCK_APPS, 5);
+    grid.child_count++;
+    grid.measured[CAVE_UI_MAX_STOCK_APPS] = true;
+    EXPECT(phone_home_update(&home, &grid, in.now_us) && home.app_count == CAVE_UI_MAX_STOCK_APPS &&
+           home.selected == 5, "map return preserves all 16 stock slots and the native selection");
+}
+
+static void test_idle_home_wand(void)
+{
+    PhoneApp app;
+    PhoneHome home;
+    phone_app_init(&app);
+    phone_home_reset(&home);
+    PhoneAppInput in = make_base_input(1000000u);
+    PhoneHomeSample grid = grid_sample(14, PHONE_HIJACK_APP_IDX);
+    grid.child_count++;
+    grid.measured[14] = true;
+    (void)step_home(&app, &in, &home, &grid, 0, 16667);
+
+    // Model a lost vector layer with a surviving label. With no input or
+    // change to the grid there must still be a bounded chance to repaint.
+    for (int focused = 1; focused >= 0; --focused) {
+        if (!focused) {
+            grid = grid_sample(14, 8);
+            (void)step_home(&app, &in, &home, &grid, 0, 16667);
+        }
+        int draws = 0, gap = 0, longest_gap = 0;
+        for (int frame = 0; frame < 600; ++frame) {
+            PhoneAppOutput out = step_home(&app, &in, &home, &grid, 0, 16667);
+            EXPECT(!out.actions && out.hide_native_label == focused &&
+                   out.pad_block_mask == (focused ? GAME_PAD_CROSS : 0),
+                   "idle repaint must leave input with the selected tile");
+            if (!out.ui_dirty) {
+                if (++gap > longest_gap) longest_gap = gap;
+                continue;
+            }
+            ++draws;
+            gap = 0;
+            CaveUiEllipse circles[CAVE_UI_MAX_CIRCLES];
+            CaveUiPoly polys[CAVE_UI_MAX_POLYS];
+            CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+            uint32_t nc, np;
+            uint32_t ns = phone_app_build_ui(&app, &in, circles, &nc, polys, &np, slots);
+            EXPECT(nc == (focused ? 3u : 2u) && np == 8 && ns == (uint32_t)focused &&
+                   (!focused || strstr(slots[0].html, "Cheats")), "idle redraw must restore the complete wand");
+        }
+        EXPECT(longest_gap < 15 && draws <= 40, "idle wand had a %d-frame gap and %d redraws in 10s",
+               longest_gap, draws);
+    }
+
+    in.pause_map = true;
+    PhoneAppOutput out = step_home(&app, &in, &home, &grid, 0, 1000000);
+    EXPECT(!out.ui_dirty && !out.pad_block_mask, "no idle redraw or input while covered by the map");
+    in.pause_map = false;
+    (void)step_home(&app, &in, &home, NULL, 0, 1000000);
+    out = step_home(&app, &in, &home, NULL, 0, 1000000);
+    EXPECT(!out.ui_dirty && !out.pad_block_mask, "no idle redraw outside the home grid");
+    grid = grid_sample(14, PHONE_HIJACK_APP_IDX);
+    (void)step_home(&app, &in, &home, &grid, 0, 16667);
+    out = step_home(&app, &in, &home, &grid, GAME_PAD_CROSS, 250000);
+    EXPECT(out.actions == PHONE_ACT_OPENED && app.app_open, "Cross wins on the redraw deadline");
+    out = step_home(&app, &in, &home, &grid, 0, 1000000);
+    EXPECT(!out.ui_dirty && app.app_open, "no idle home refresh inside Cheats");
+}
+
+static void test_home_focus_gaps(void)
+{
+    PhoneHome home;
+    PhoneApp app;
+    PhoneAppInput in = make_base_input(3000000u);
+    PhoneHomeSample wand = grid_sample(14, PHONE_HIJACK_APP_IDX);
+    PhoneHomeSample tie = wand;
+    tie.bounds[8][2] += 4 * 20;
+    tie.bounds[8][3] += 4 * 20;
+    phone_home_reset(&home);
+    phone_app_init(&app);
+    (void)step_home(&app, &in, &home, &wand, 0, 16667);
+    PhoneAppOutput out = step_home(&app, &in, &home, &tie, 0, 33333);
+    EXPECT(home.selected == -1 && app.icon_focused && out.hide_native_label &&
+           (out.pad_block_mask & GAME_PAD_CROSS), "one ambiguous selection must not release Cross");
+    out = step_home(&app, &in, &home, &wand, GAME_PAD_CROSS, 33333);
+    EXPECT(out.actions == PHONE_ACT_OPENED && app.app_open, "no dead interval after focus returns");
+    (void)step_home(&app, &in, &home, &wand, 0, 16667);
+    (void)step_home(&app, &in, &home, &wand, GAME_PAD_CIRCLE, 16667);
+    out = step_home(&app, &in, &home, NULL, 0, 33333);
+    EXPECT(app.on_home_screen && app.icon_focused && out.hide_native_label &&
+           (out.pad_block_mask & GAME_PAD_CROSS), "missing frame immediately after Circle");
+    PhoneHomeSample partial = wand;
+    memset(partial.bounds[PHONE_HIJACK_APP_IDX], 0, sizeof(partial.bounds[0]));
+    out = step_home(&app, &in, &home, &partial, 0, 33333);
+    EXPECT(app.on_home_screen && app.icon_focused && out.hide_native_label, "short incomplete tile read");
+    out = step_home(&app, &in, &home, NULL, GAME_PAD_CROSS, PHONE_HOME_GRACE_US - 66666);
+    EXPECT(!app.on_home_screen && !app.icon_focused && !out.actions && !out.pad_block_mask,
+           "a run of missing frames must expire without extending the deadline");
+    (void)step_home(&app, &in, &home, &wand, 0, 16667);
+    out = step_home(&app, &in, &home, &tie, GAME_PAD_LEFT, 16667);
+    EXPECT(!app.icon_focused && out.hide_native_label && !out.pad_block_mask,
+           "moving off a tied tile gives control to the native phone");
+    PhoneHomeSample other = grid_sample(14, 8);
+    out = step_home(&app, &in, &home, &other, GAME_PAD_CROSS, 16667);
+    EXPECT(!out.actions && !out.pad_block_mask && !out.hide_native_label, "no interception on neighbor");
+    (void)step_home(&app, &in, &home, &wand, 0, 16667);
+    memset(other.bounds[PHONE_HIJACK_APP_IDX], 0, sizeof(other.bounds[0]));
+    out = step_home(&app, &in, &home, &other, GAME_PAD_CROSS, 16667);
+    EXPECT(!out.actions && !out.pad_block_mask && !out.hide_native_label,
+           "a readable neighbor wins even when the News tile is missing");
+    (void)step_home(&app, &in, &home, &wand, 0, 16667);
+    in.phone_open = false;
+    phone_home_reset(&home);
+    out = step_home(&app, &in, &home, NULL, 0, 16667);
+    EXPECT(!app.icon_focused && !out.pad_block_mask, "close cancels retained focus");
+    in.phone_open = true;
+    out = step_home(&app, &in, &home, &tie, GAME_PAD_CROSS, 16667);
+    EXPECT(!app.icon_focused && !out.pad_block_mask && !out.actions,
+           "reopening never reuses the previous phone's selected tile");
+}
+
 static void test_home_pill_font_and_no_news_flash(void)
 {
     PhoneApp app;
@@ -1075,7 +1340,11 @@ static void test_section_counts_and_paging(void)
     (void)press_btn(&app, &in, GAME_PAD_UP);
     in.cheat_unlock_enabled = true;
     phone_app_build_ui(&app, &in, circles, &cc, NULL, NULL, slots);
-    expect_row(slots, 4, "Settings", "2 >", false);
+    expect_row(slots, 4, "Settings", "3 >", false);
+    in.powers.available = true;
+    phone_app_build_ui(&app, &in, circles, &cc, NULL, NULL, slots);
+    expect_row(slots, 4, "Settings", "4 >", false);
+    in.powers.available = false;
     EXPECT(cc && (uint32_t)circles[cc - 1].fill[0] == 0x28C76Fu, "settings state follows scroll");
     (void)press_btn(&app, &in, GAME_PAD_DOWN);
     (void)press_btn(&app, &in, GAME_PAD_DOWN);
@@ -1213,7 +1482,101 @@ static void test_settings_opt_in_toggles_and_unlock_validator(void)
         (void)press_btn(&app, &in, GAME_PAD_DOWN);
     (void)press_btn(&app, &in, GAME_PAD_CROSS);
     EXPECT(phone_app_current_page(&app) == PHONE_PAGE_SETTINGS, "entered Settings page");
-    EXPECT(phone_app_page_row_count(PHONE_PAGE_SETTINGS, 0, &in) == 2, "Settings has 2 toggles");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_SETTINGS, 0, &in) == 3, "Settings has 2 toggles and Stream Effects");
+    in.powers.available = true;
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_SETTINGS, 0, &in) == 4, "Settings shows Powers (Beta) when script hook is live");
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_POWERS_HUB, 0, &in) == PG_COUNT + 1, "Powers + Stop");
+    PhoneApp save = app;
+    for (int i = 0; i < 3; ++i) (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_POWERS_HUB, "Powers hub");
+    const PhonePageId pages[] = {PHONE_PAGE_POWERS_SELF, PHONE_PAGE_POWERS_VEH, PHONE_PAGE_POWERS_COMBAT,
+                                 PHONE_PAGE_POWERS_WORLD, PHONE_PAGE_POWERS_CHAOS, PHONE_PAGE_POWERS_MODELS,
+                                 PHONE_PAGE_POWERS_GARAGE, PHONE_PAGE_POWERS_CAMERA, PHONE_PAGE_POWERS_GUNS,
+                                 PHONE_PAGE_POWERS_SQUAD, PHONE_PAGE_PROPS, PHONE_PAGE_TELEPORTS, PHONE_PAGE_MODULES};
+    const int base[] = {6, 5, 0, 3, 5, 0, 1, 0, 0, 0, 6, 4, 4};
+    const PowerCmdKind legacy[PG_COUNT][6] = {
+        [PG_SELF] = {POWER_CMD_SUPER_JUMP, POWER_CMD_NEVER_WANTED, POWER_CMD_WANTED_STARS,
+                     POWER_CMD_WANTED_STARS, POWER_CMD_NO_RAGDOLL, POWER_CMD_HEAL},
+        [PG_VEH] = {POWER_CMD_RANDOM_PAINT, POWER_CMD_RAINBOW_CAR, POWER_CMD_VEH_BOOST,
+                    POWER_CMD_VEH_HOP, POWER_CMD_DESPAWN_VEH},
+        [PG_WORLD] = {POWER_CMD_WEATHER, POWER_CMD_TIME, POWER_CMD_FREEZE_TIME},
+        [PG_CHAOS] = {POWER_CMD_TP_WAYPOINT, POWER_CMD_SKYDIVE, POWER_CMD_LAUNCH_TRAFFIC,
+                      POWER_CMD_SPAWN_GUARD, POWER_CMD_DESPAWN_GUARDS}
+    };
+    const CreatorAction commands[][6] = {
+        {CREATOR_SPAWN, CREATOR_DELETE_LAST, CREATOR_CLEAR, CREATOR_SAVE_BUILD, CREATOR_LOAD, CREATOR_DELETE_BUILD},
+        {CREATOR_PRESET, CREATOR_SAVE_POINT, CREATOR_SAVED, CREATOR_DELETE_POINT},
+        {CREATOR_ALLOW_PROPS, CREATOR_ALLOW_TP, CREATOR_BANNER, CREATOR_CUE}
+    };
+    for (PowerGroup g = 0; g < PG_COUNT; ++g) {
+        (void)press_btn(&app, &in, GAME_PAD_CROSS);
+        EXPECT(phone_app_current_page(&app) == pages[g], "Powers page %d", g);
+        if (g == PG_GARAGE) {
+            verify_page_ui(&app, &in, "Save current car");
+            (void)press_btn(&app, &in, GAME_PAD_LEFT);
+            PhoneAppOutput save_car = press_btn(&app, &in, GAME_PAD_CROSS);
+            EXPECT(save_car.power_cmd == POWER_CMD_SAVE_GARAGE && save_car.power_val == 10, "save slot wraps");
+        }
+        int row = base[g];
+        for (int i = 0; i < row; ++i) {
+            if (g >= PG_PROPS) {
+                CreatorAction op = commands[g - PG_PROPS][i];
+                if (op == CREATOR_SPAWN || op == CREATOR_PRESET || op == CREATOR_SAVE_BUILD ||
+                    op == CREATOR_SAVE_POINT || op == CREATOR_BANNER || op == CREATOR_CUE)
+                    (void)press_btn(&app, &in, GAME_PAD_LEFT);
+                verify_page_ui(&app, &in, phone_app_page_title(pages[g], 0));
+                PhoneAppOutput cmd = press_btn(&app, &in, GAME_PAD_CROSS);
+                EXPECT(cmd.actions & PHONE_ACT_POWER_CMD && cmd.power_cmd == POWER_CMD_CREATOR &&
+                       cmd.creator_cmd == op, "creator action %d", op);
+                int expected = g == PG_PROPS ? (i == 0 ? PROP_COUNT-1 : i >= 3 ? PROP_SLOTS : 0) :
+                               g == PG_TELEPORTS ? (i == 0 ? PLACE_SPACE_DROP : TELEPORT_SLOTS) :
+                               i < 2 ? 1 : i == 2 ? BANNER_COUNT-1 : CUE_COUNT-1;
+                EXPECT(cmd.power_val == expected, "creator action %d value %d", op, cmd.power_val);
+            } else if (g != PG_GARAGE) {
+                PhoneAppOutput cmd = press_btn(&app, &in, GAME_PAD_CROSS);
+                EXPECT((cmd.actions & PHONE_ACT_POWER_CMD) && cmd.power_cmd == legacy[g][i],
+                       "legacy command group %d row %d", g, i);
+                if (cmd.power_cmd == POWER_CMD_WANTED_STARS)
+                    EXPECT(cmd.power_val == (i == 2 ? 5 : 0), "set/clear wanted level");
+            }
+            (void)press_btn(&app, &in, GAME_PAD_DOWN);
+        }
+        if (g == PG_MODULES) {
+            PhoneAppOutput toast = press_btn(&app, &in, GAME_PAD_CROSS);
+            EXPECT(toast.power_cmd == POWER_CMD_TOAST, "Test toast uses native HUD");
+            ++row;
+        }
+        for (StreamPower id = 0; id < SP_COUNT; ++id) {
+            if (stream_power_specs[id].group != g) continue;
+            verify_page_ui(&app, &in, stream_power_specs[id].label);
+            if (id == SP_CAR_TRICK) (void)press_btn(&app, &in, GAME_PAD_LEFT);
+            if (id == SP_SLOW_MOTION || id == SP_RAINING_ANIMALS || id == SP_SWAP_ANIMAL ||
+                id == SP_VEHICLE_WRAP || id == SP_VEHICLE_STANCE || id == SP_TOP_SPEED_BOOST || id == SP_SCREEN_GRADING)
+                (void)press_btn(&app, &in, GAME_PAD_RIGHT);
+            PhoneAppOutput o = press_btn(&app, &in, GAME_PAD_CROSS);
+            EXPECT((o.actions & PHONE_ACT_POWER_CMD) && o.power_cmd == POWER_CMD_STREAM &&
+                   o.power_id == id, "action %s", stream_power_specs[id].id);
+            if (id == SP_SWAP_ANIMAL) EXPECT(o.power_val == ANIMAL_CAT, "choose cat");
+            if (id == SP_VEHICLE_STANCE) EXPECT(o.power_val == STANCE_HIGH, "choose high stance");
+            if (id == SP_VEHICLE_WRAP) EXPECT(o.power_val == WRAP_GOLD, "choose gold");
+            if (id == SP_TOP_SPEED_BOOST) EXPECT(o.power_val == 30, "choose speed");
+            if (id == SP_SCREEN_GRADING) EXPECT(o.power_val == GRADE_FILM, "choose film");
+            if (id == SP_SPAWN_GARAGE_CAR) EXPECT(o.power_val == 10, "shared slot");
+            if (id == SP_CAR_TRICK) EXPECT(o.power_val == TRICK_WHEELIE, "choose trick");
+            if (id == SP_SLOW_MOTION) EXPECT(o.power_val == 40, "choose time scale");
+            if (id == SP_RAINING_ANIMALS) EXPECT(o.power_val == 4, "choose dog count");
+            (void)press_btn(&app, &in, GAME_PAD_DOWN);
+            ++row;
+        }
+        EXPECT(phone_app_page_row_count(pages[g], 0, &in) == row, "Powers page count %d", g);
+        (void)press_btn(&app, &in, GAME_PAD_CIRCLE);
+        (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    }
+    PhoneAppOutput stop = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((stop.actions & PHONE_ACT_STREAM_RUN) && stop.stream_id == FX_CLEAR, "Stop without active scene");
+    app = save;
+    in.powers.available = false;
 
     // Row 0: AutoSave Guard toggle On via Cross, then Off via Left
     PhoneAppOutput s1 = press_btn(&app, &in, GAME_PAD_CROSS);
@@ -1332,8 +1695,210 @@ static void test_unlock_restore(void)
     EXPECT(ps5_find_zero_gap(zeros, sizeof(zeros), 1, 8, SIZE_MAX) == SIZE_MAX, "oversize margin");
 }
 
+static void test_ui_ownership(void)
+{
+    const uint64_t stock = 1, phone = 2, other = 3;
+    EXPECT(phone_ui_owner(stock, stock, 0) == PHONE_UI_STOCK, "normal startup");
+    EXPECT(phone_ui_owner(other, stock, 0) == PHONE_UI_OTHER, "another menu is present at launch");
+    EXPECT(phone_ui_owner(0, stock, phone) == PHONE_UI_UNKNOWN, "failed read cannot prove ownership");
+    EXPECT(phone_ui_owner(0, stock, 0) == PHONE_UI_UNKNOWN, "two missing values never match");
+    EXPECT(phone_ui_owner(phone, stock, phone) == PHONE_UI_OURS, "normal shutdown");
+    EXPECT(phone_ui_owner(stock, stock, phone) == PHONE_UI_STOCK, "already released");
+    EXPECT(phone_ui_owner(other, stock, phone) == PHONE_UI_OTHER, "another menu took over");
+
+    // A prior successful check is not permission to act after another owner arrives.
+    uint64_t live = stock;
+    EXPECT(phone_ui_owner(live, stock, 0) == PHONE_UI_STOCK, "initial check passes");
+    live = other;
+    EXPECT(phone_ui_owner(live, stock, phone) != PHONE_UI_STOCK, "lost launch race");
+    EXPECT(!phone_ui_can_restore(live, stock, phone, stock), "keep the new owner's UI on reload");
+    EXPECT(!phone_ui_can_restore(0, stock, phone, stock), "unknown owner blocks restore");
+    EXPECT(!phone_ui_can_restore(phone, stock, phone, other), "never replay a saved foreign owner");
+    EXPECT(!phone_ui_can_restore(stock, stock, phone, stock), "already restored is a no-op");
+    EXPECT(phone_ui_can_restore(phone, stock, phone, stock), "restore only our own change");
+}
+
+static void test_stream_controls(void)
+{
+    PhoneApp app;
+    phone_app_init(&app);
+    PhoneAppInput in = make_base_input(7000000u);
+    open_app_from_home(&app, &in);
+    for (int i = 0; i < 5; i++) (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    for (int i = 0; i < 2; i++) (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    (void)press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(phone_app_current_page(&app) == PHONE_PAGE_STREAM, "Settings opens Stream Effects");
+    EXPECT(!in.stream.remote, "stream defaults off");
+    verify_page_ui(&app, &in, "Stream Effects (standalone)");
+    // For all 32 combinations, every action row must fire precisely its visible ID.
+    for (unsigned mask = 0; mask <= FX_TIMED_MASK; ++mask) {
+        if (mask & ~FX_TIMED_MASK) continue;
+        PhoneApp test = app;
+        PhoneAppInput list = in;
+        list.stream.supported = mask;
+        (void)phone_app_step(&test, &list);
+        int rows = phone_app_page_row_count(PHONE_PAGE_STREAM, 0, &list);
+        int row = 2;
+        (void)press_btn(&test, &list, GAME_PAD_DOWN);
+        PhoneAppOutput tags = press_btn(&test, &list, GAME_PAD_CROSS);
+        EXPECT(tags.actions == PHONE_ACT_NAMETAGS && tags.nametags_enabled, "donor switch mask %u", mask);
+        (void)press_btn(&test, &list, GAME_PAD_DOWN);
+        PhoneAppOutput overlay = press_btn(&test, &list, GAME_PAD_CROSS);
+        EXPECT(overlay.actions == PHONE_ACT_OVERLAY && overlay.overlay_enabled, "overlay switch mask %u", mask);
+        if (mask) {
+            (void)press_btn(&test, &list, GAME_PAD_DOWN);
+            EXPECT(!(press_btn(&test, &list, GAME_PAD_CROSS).actions & PHONE_ACT_STREAM_RUN),
+                   "idle Clear for mask %u", mask);
+            ++row;
+        }
+        for (int i = 1; i < FX_CLEAR; ++i) {
+            if (i != FX_PLANE && !(mask & FX_BIT(i))) continue;
+            (void)press_btn(&test, &list, GAME_PAD_DOWN);
+            ++row;
+            CaveUiSlot entries[CAVE_UI_MAX_SLOTS];
+            phone_app_build_ui(&test, &list, NULL, NULL, NULL, NULL, entries);
+            expect_row(entries, row - phone_app_scroll_top(&test), stream_labels[i].label, "Run", false);
+            PhoneAppOutput click = press_btn(&test, &list, GAME_PAD_CROSS);
+            EXPECT((click.actions & PHONE_ACT_STREAM_RUN) && click.stream_id == (StreamId)i,
+                   "mask %u row %d sends ID %d", mask, row, i);
+        }
+        EXPECT(rows == row + 1, "mask %u row count", mask);
+    }
+    PhoneAppOutput o = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT(!(o.actions & PHONE_ACT_STREAM_SWITCH), "no accidental arm with directional keys");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_SWITCH) && o.allow_stream, "confirm enables access");
+    // Reproduce closing the phone with a direction still held and only the plane available.
+    PhoneApp closing = app;
+    PhoneAppInput live = in;
+    live.stream.remote = true;
+    live.buttons = GAME_PAD_UP;
+    live.now_us += 60000u;
+    (void)phone_app_step(&closing, &live);
+    live.on_home_screen = live.phone_open = false;
+    const uint32_t controls[] = {GAME_PAD_UP, 0, GAME_PAD_L3, GAME_PAD_R3, 0};
+    for (size_t i = 0; i < sizeof(controls) / sizeof(*controls); ++i) {
+        live.now_us += 200000u;
+        live.buttons = controls[i];
+        o = phone_app_step(&closing, &live);
+        EXPECT(!o.actions && !o.pad_block_mask && !closing.hold_btn && !closing.app_open,
+               "closed stream menu yields gameplay controls on step %zu", i);
+    }
+    // A running effect never owns buttons once the pause map covers the phone.
+    PhoneApp paused = app;
+    PhoneAppInput covered = in;
+    covered.pause_map = true;
+    covered.stream.active = FX_HURRICANE;
+    covered.stream.phase = FX_RUNNING;
+    covered.stream.seconds = 11;
+    covered.stream.supported = FX_TIMED_MASK;
+    const uint32_t pause_keys[] = {GAME_PAD_UP, GAME_PAD_CROSS, GAME_PAD_CIRCLE, GAME_PAD_L3, 0};
+    for (size_t i = 0; i < sizeof(pause_keys)/sizeof(*pause_keys); ++i) {
+        covered.buttons = pause_keys[i];
+        covered.now_us += 50000;
+        o = phone_app_step(&paused, &covered);
+        EXPECT(!o.actions && !o.pad_block_mask && !paused.hold_btn,
+               "pause map keeps input during stream action at step %zu", i);
+    }
+    in.stream.remote = true;
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    EXPECT(strstr(slots[29].html, "Plane only"), "stream switch does not promise timed effects");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_SWITCH) && !o.allow_stream, "confirm disables access");
+    in.stream.remote = false;
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_STREAM, 0, &in) == 4, "three switches and a plane");
+    in.nametags_enabled = true;
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 1, "3D Donor Tags", "On", false);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(o.actions == PHONE_ACT_NAMETAGS && !o.nametags_enabled, "tag switch independent of network");
+    in.nametags_enabled = false;
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 1, "3D Donor Tags", "Off", false);
+    o = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT(o.actions == PHONE_ACT_NAMETAGS && o.nametags_enabled, "right enables donor tags");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 2, "In-Game Overlay", "Off", false);
+    EXPECT(strstr(slots[29].html, "donor messages") && strstr(slots[30].html, "X Toggle"), "overlay hint");
+    o = press_btn(&app, &in, GAME_PAD_RIGHT);
+    EXPECT(o.actions == PHONE_ACT_OVERLAY && o.overlay_enabled, "right enables overlay with stream off");
+    in.overlay_enabled = true;
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 2, "In-Game Overlay", "On", false);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(o.actions == PHONE_ACT_OVERLAY && !o.overlay_enabled, "confirm disables overlay");
+    o = press_btn(&app, &in, GAME_PAD_LEFT);
+    EXPECT(o.actions == PHONE_ACT_OVERLAY && !o.overlay_enabled, "left disables overlay");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 3, "Spawn Dodo", "Run", false);
+    EXPECT(strstr(slots[29].html, "Spawns one plane") && strstr(slots[30].html, "X Run"),
+           "native action is visible without scrolling and has the correct hint");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_PLANE, "only native action");
+    in.plane_wait = 30;
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(!(o.actions & PHONE_ACT_STREAM_RUN), "plane cooldown");
+    in.plane_wait = 0;
+    in.stream.supported = FX_TIMED_MASK & ~FX_BIT(FX_WATER);
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_STREAM, 0, &in) == 9, "partial catalog hides water");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(!(o.actions & (PHONE_ACT_STREAM_RUN | PHONE_ACT_STREAM_SWITCH)) &&
+           phone_app_selected_row(&app) == 0, "no confirmation during a catalog change");
+    for (int i = 0; i < 4; ++i) (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_HURRICANE, "manual test while LAN off");
+    in.stream.active = FX_HURRICANE;
+    in.stream.phase = FX_STARTING;
+    in.stream.seconds = 2;
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    EXPECT(strstr(slots[29].html, "Waiting for the game"), "pending does not imply applied");
+    in.stream.phase = FX_RUNNING;
+    in.stream.seconds = 10;
+    verify_page_ui(&app, &in, "Stream Effects (active)");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(!(o.actions & PHONE_ACT_STREAM_RUN), "busy rejects repeat");
+    (void)press_btn(&app, &in, GAME_PAD_UP);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_CLEAR, "stop active effect");
+    in.stream.active = FX_NONE;
+    in.stream.phase = FX_IDLE;
+    in.stream.seconds = 0;
+    for (int i = 0; i < 4; i++) (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_PLANE, "manual plane");
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_DOG, "skip unavailable water");
+    in.stream.supported = FX_TIMED_MASK;
+    EXPECT(phone_app_page_row_count(PHONE_PAGE_STREAM, 0, &in) == 10, "all six, clear and three switches");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(!o.actions, "changing the list cannot substitute Flood for Dog");
+    for (int i = 0; i < 8; ++i) (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_WATER, "manual flood");
+    in.stream.active = FX_WATER;
+    in.stream.phase = FX_RESTORING;
+    verify_page_ui(&app, &in, "Stream Effects (restoring water)");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT(!(o.actions & PHONE_ACT_STREAM_RUN), "no overlapping flood during recovery");
+    in.stream.active = FX_NONE;
+    in.stream.phase = FX_IDLE;
+    in.stream.seconds = 0;
+    (void)press_btn(&app, &in, GAME_PAD_DOWN);
+    verify_page_ui(&app, &in, "Stream Effects (last row)");
+    o = press_btn(&app, &in, GAME_PAD_CROSS);
+    EXPECT((o.actions & PHONE_ACT_STREAM_RUN) && o.stream_id == FX_DOG, "last row dog");
+}
+
 int main(void)
 {
+    test_stream_controls();
+    test_ui_ownership();
     test_standalone_root_without_addons();
     test_player_page_max_stats_row();
     test_vehicles_catalog_and_subcategories();
@@ -1342,6 +1907,10 @@ int main(void)
     test_addons_visible_on_first_screen();
     test_flight_with_physique();
     test_vipatch_v16_status_rows();
+    test_changing_home_grid();
+    test_home_after_pause_map();
+    test_idle_home_wand();
+    test_home_focus_gaps();
     test_home_pill_font_and_no_news_flash();
     test_home_icon_wand_vector_glyph();
     test_all_pages_html_never_truncates();

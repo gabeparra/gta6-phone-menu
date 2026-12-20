@@ -49,6 +49,12 @@ Use a copy of GTA VI you own and stay offline. Don't use the menu in multiplayer
 
 3. Load story mode and wait for the attachment notification. Press **D-pad Up**, select the **wand** in the News slot and press **Cross**. The rest of the phone works as usual.
 
+### Using another menu
+
+Phone Menu and Leonida Menu v0.6 need the same game UI callback. Choose which menu to use before starting a session. If Leonida already owns the UI, this build of Phone Menu stays on standby for the rest of that game session. It leaves the controller alone. Its HTTP service can still answer status checks, but the wand and vehicle commands are unavailable.
+
+If Phone Menu starts first, Leonida v0.6 can report a UI conflict and exit. Closing GTA alone can leave Phone Menu running and ready to attach to the next session. Stop Phone Menu with its existing shutdown control before starting a Leonida session. Neither menu needs a change to your save.
+
 ### Controls
 
 | Button | Inside Cheats |
@@ -69,7 +75,7 @@ A number and **>** tell you how much is inside a section. A small green light by
 | **Player & Wanted** | Set Max Muscle & Stamina, adjust your wanted level, add cash, get armor or pick up a parachute. |
 | **Weapons & Chaos** | Find the game's ammo, weapon and chaos cheats in one place. |
 | **World & Filters** | Set the time, cycle weather, switch between four seasons or use one of 16 vanilla screen filters. Seven built-in color filters have adjustable strength from 10% to 100%. |
-| **Settings** | Choose whether to enable AutoSave Guard or Unlock All Cheats. Both start off. |
+| **Settings** | Manage AutoSave Guard, Unlock All Cheats, [Stream Effects](docs/stream-effects.md) (opt-in local HTTP triggers, 3D floating donor nametags, customizable in-game HUD overlay) and **Powers (Beta)** (self/vehicle/combat/world powers, 10 garage save slots, animal swaps, cameras, fun guns, and [creator modules](docs/creator-modules.md) for props, saved teleports and HUD alerts). |
 
 ### Stats and saves
 
@@ -147,8 +153,12 @@ The menu listens on **TCP 9137** without authentication. Keep it on a trusted lo
 
 | Request | Result |
 | --- | --- |
-| `GET /status` | Version, attachment, gameplay, toggles, save settings, add-ons, `vehicle_count` and `vehicle_categories` |
+| `GET /status` | Version, attachment, gameplay, toggles, save settings, add-ons, `vehicle_count` and `vehicle_categories`. When `ui_conflict` is true, Phone Menu is on standby because another menu owns the UI. |
 | `GET /phone` | Page, selection, active jobs and Scaleform counters |
+| `GET /actions` | Load the core English and Portuguese action list after you turn on **Allow stream**. |
+| `POST /actions/<id>` | Request one core action with JSON. See [stream controls](docs/stream-effects.md) for cooldowns and recovery. |
+| `GET /trigger/actions` | Load the full bilingual action catalog (up to 87 actions with parameter hints) while **Allow stream** is on. |
+| `POST /trigger` | Send a structured JSON trigger (`action`, `params`, `durationMs`, `sender`, `overlay`) while **Allow stream** is on. |
 | `GET /ui` | Active Scaleform movies |
 | `GET /log` | Recent menu log |
 | `GET /stats` | Read-only stats for Jason and Lucia |
@@ -162,6 +172,13 @@ The menu listens on **TCP 9137** without authentication. Keep it on a trusted lo
 | `PUT /shutdown` | Detach the phone menu and exit |
 
 The braces mean choose one value, for example `/phone/open/1`. Invalid command values return 400. A busy or unavailable phone command returns 409. A queued command can still fail in the game. Check the log for the result.
+
+If the wand disappears, check `GET /phone` while it's happening. Mention what replaced it, whether the label still said **Cheats**, and whether you were in a vehicle or had just closed the pause map.
+
+- `icon_focused` tells you if Cheats is selected. On an idle home screen, `render_count` should keep increasing about four times a second.
+- `pause_map` tells you if the pause map is covering the phone. `map_returns` counts trips back to the same phone from the map.
+- `home_apps` counts icons on the home screen. `home_changes` counts changes to that number while the grid stays open.
+- `home_gaps` counts frames that reused the last good layout. `movie_recoveries` counts times the phone reappeared on a second check.
 
 Flying Cars and Physique use loopback ports `9136` and `9138`. Patch masks are defined in [addons.h](src/addons.h). Local Co-op runs separately and has no controls in the phone menu.
 

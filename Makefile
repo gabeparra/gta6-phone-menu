@@ -1,7 +1,16 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
+ifeq ($(SANITIZE),1)
+    CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+    LDFLAGS += -fsanitize=address,undefined
+endif
 WARNINGS := -std=c11 -Wall -Wextra -Werror -Wpedantic
 PYTHON ?= python3
+CREATOR_SRCS := src/creator_store.c src/prop_builds.c src/teleports.c
+CREATOR_HDRS := src/creator_types.h src/creator_store.h src/prop_builds.h src/teleports.h
+STREAM_SRCS := src/creator_host.c $(CREATOR_SRCS) src/stream_labels.c src/stream_effects.c src/stream_scene.c src/stream_traffic.c src/ps5_stream_world.c src/stream_trigger.c
+STREAM_HDRS := src/creator_host.h $(CREATOR_HDRS) src/stream_effects.h src/stream_scene.h src/stream_internal.h src/ps5_stream_world.h src/stream_trigger.h
+STREAM_TESTS := tests/test_cave_r6.c tests/test_prop_builds.c tests/test_teleports.c tests/test_cave_r3.c tests/test_creator.c tests/test_garage.c tests/test_cave_sandbox.c tests/test_cave_powers.c tests/cave_fixture.h tests/test_stream.c tests/test_ps5_stream_world.c tests/stream_world.h tests/stream_world.c tests/stream_receiver.c tests/test_receiver.py
 
 SDK_RELEASE := v0.50
 SDK_HASH := 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
@@ -32,17 +41,27 @@ CAVE_CFLAGS := -std=c11 -Oz -ffunction-sections -fdata-sections -Wall -Wextra -W
                -fno-builtin -fno-stack-protector -fno-plt -fno-jump-tables \
                -mno-red-zone -mno-avx -msse2
 
-PORTABLE_SRCS := src/vehicles.c src/vanilla_cheats.c src/addons.c src/player_stats.c src/phone_app.c src/http_server.c
-PORTABLE_HDRS := src/cave_ipc.h src/gta6_offsets.h src/vehicles.h src/vanilla_cheats.h \
-                 src/addons.h src/player_stats.h src/phone_app.h src/http_server.h src/ps5_injector.h
+# DEBUG_HTTP=1 builds the hardware bring-up ELF: it adds the read-only GET /debug routes and marks the version.
+VERSION ?= 0.3
+DEBUG_HTTP ?= 0
+ifeq ($(DEBUG_HTTP),1)
+    PS5_DEFS := -DPHONE_DEBUG_HTTP -DPHONE_MENU_VERSION='"$(VERSION)-debug"'
+else
+    PS5_DEFS := -DPHONE_MENU_VERSION='"$(VERSION)"'
+endif
 
+PORTABLE_SRCS := $(STREAM_SRCS) src/garage.c src/vehicles.c src/vanilla_cheats.c src/addons.c src/player_stats.c src/phone_home.c src/phone_app.c src/http_server.c
+PORTABLE_HDRS := $(STREAM_HDRS) src/garage.h src/cave_ipc.h src/gta6_offsets.h src/vehicles.h src/vanilla_cheats.h \
+                 src/addons.h src/player_stats.h src/phone_home.h src/phone_app.h src/http_server.h src/ps5_injector.h
+
+POWER_HDRS := src/cave_ui.h src/cave_tags.h src/cave_hud.h src/cave_weather.h src/cave_fall.h src/cave_props.h src/cave_teleports.h src/cave_alerts.h src/cave_powers.h src/cave_wanted.h src/cave_models.h src/cave_sandbox.h src/cave_camera.h src/cave_garage.h src/cave_guns.h
 CAVE_BLOB_HDR := build/game_cave_blob.h
 BOOT_BLOB_HDR := build/boot_cave_blob.h
 ELF := build/gta6-phone-menu.elf
 NOTICES := LICENSE COPYING.GPLv3 NOTICES.md
 SOURCE_BUNDLE := build/gta6-phone-menu-source.tar.gz
 
-.PHONY: all sdk cave ps5 inspect source test clean
+.PHONY: all sdk cave ps5 inspect source test check-reference clean
 .DELETE_ON_ERROR:
 all: test ps5
 
@@ -63,8 +82,8 @@ source: $(SDK_SOURCE) | build
 	echo '$(SDK_SOURCE_HASH)  $<' | sha256sum -c -
 	tar -xOzf $< sdk-$(SDK_COMMIT)/LICENSE | cmp COPYING.GPLv3 -
 	tar -czf $(SOURCE_BUNDLE).tmp --transform='s,^,gta6-phone-menu/,' \
-		Makefile README.md docs/vehicles.md $(NOTICES) $(SDK_SOURCE) \
-		src/ps5.c src/ps5_injector.c src/game_cave.c src/boot_cave.c $(PORTABLE_SRCS) $(PORTABLE_HDRS) \
+		Makefile README.md docs/vehicles.md docs/stream-effects.md docs/creator-modules.md $(STREAM_TESTS) $(NOTICES) $(SDK_SOURCE) \
+		src/ps5.c src/ps5_injector.c src/game_cave.c $(POWER_HDRS) src/boot_cave.c $(PORTABLE_SRCS) $(PORTABLE_HDRS) \
 		scripts/bin2header.py scripts/vehicle_catalog.py data/vehicles.csv scripts/cave.ld scripts/boot_cave.ld \
 		tests/test_phone_menu.c tests/test_addons.c tests/test_player_stats.c tests/test_http.c tests/test_catalog.py
 	mv $(SOURCE_BUNDLE).tmp $(SOURCE_BUNDLE)
@@ -81,7 +100,7 @@ SDK_DEP := $(PS5_CC)
 endif
 sdk: $(SDK_DEP)
 
-build/game_cave.o: src/game_cave.c src/cave_ipc.h src/gta6_offsets.h | build
+build/game_cave.o: src/game_cave.c $(POWER_HDRS) src/cave_ipc.h src/creator_types.h src/gta6_offsets.h | build
 	$(CAVE_CC) $(CAVE_CFLAGS) -c $< -o $@
 
 build/game_cave.elf: build/game_cave.o scripts/cave.ld $(SDK_DEP)
@@ -94,10 +113,10 @@ $(CAVE_BLOB_HDR): build/game_cave.bin build/game_cave.elf scripts/bin2header.py
 	$(PYTHON) scripts/bin2header.py \
 		--bin build/game_cave.bin --elf build/game_cave.elf --nm $(PS5_NM) \
 		--out $@ --prefix GAME_CAVE --array kGameCaveBlob \
-		--entry PadReadStateHook --ui-entry OnAcquireHook \
+		--entry PadReadStateHook --ui-entry OnAcquireHook --script-entry ScriptTickHook \
 		--sentinel 0x5249504150484F4E --hdr-sentinel 0x4844525050484F4E
 
-build/boot_cave.o: src/boot_cave.c src/cave_ipc.h | build
+build/boot_cave.o: src/boot_cave.c src/cave_ipc.h src/creator_types.h | build
 	$(CAVE_CC) $(CAVE_CFLAGS) -c $< -o $@
 
 build/boot_cave.elf: build/boot_cave.o scripts/boot_cave.ld $(SDK_DEP)
@@ -126,18 +145,29 @@ inspect: $(ELF) build/game_cave.elf build/boot_cave.elf
 	ls -la build/game_cave.bin build/boot_cave.bin $(ELF)
 
 $(ELF): build/vehicle_catalog.h src/ps5.c src/ps5_injector.c $(PORTABLE_SRCS) $(PORTABLE_HDRS) $(CAVE_BLOB_HDR) $(BOOT_BLOB_HDR) $(SDK_DEP) $(NOTICES) Makefile | build
-	$(PS5_CC) -std=c11 -Wall -Wextra -Werror -O2 -g -Isrc -Ibuild \
+	$(PS5_CC) -std=c11 -Wall -Wextra -Werror -Wno-unreachable-code-generic-assoc -O2 -g -Isrc -Ibuild $(PS5_DEFS) \
 		src/ps5.c src/ps5_injector.c $(PORTABLE_SRCS) -o $@
 	# Carry the licenses in the ELF without loading them into the game.
 	$(PS5_OBJCOPY) --add-section .license=LICENSE --add-section .gpl3=COPYING.GPLv3 \
 		--add-section .notices=NOTICES.md $@
 
-test: build/test-phone-menu build/test-addons build/test-player-stats build/test-http
+test: build/test-phone-menu build/test-addons build/test-player-stats build/test-http build/test-stream build/test-ps5-stream-world build/test-cave-powers build/test-garage build/test-cave-sandbox build/test-prop-builds build/test-teleports build/test-cave-r3 build/test-cave-r6 build/test-creator build/test-receiver
 	./build/test-phone-menu
 	./build/test-addons
 	./build/test-player-stats
 	./build/test-http
 	$(PYTHON) -B tests/test_catalog.py
+	./build/test-stream
+	./build/test-ps5-stream-world
+	./build/test-cave-powers
+	./build/test-garage
+	./build/test-cave-sandbox
+	./build/test-prop-builds
+	./build/test-teleports
+	./build/test-cave-r3
+	./build/test-cave-r6
+	./build/test-creator
+	$(PYTHON) -B tests/test_receiver.py
 
 build/vehicle_catalog.h: data/vehicles.csv scripts/vehicle_catalog.py | build
 	$(PYTHON) scripts/vehicle_catalog.py $< $@
@@ -151,10 +181,46 @@ build/test-addons: tests/test_addons.c $(PORTABLE_SRCS) src/ps5_injector.c $(POR
 build/test-player-stats: tests/test_player_stats.c $(PORTABLE_SRCS) $(PORTABLE_HDRS) build/vehicle_catalog.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc -Ibuild tests/test_player_stats.c $(PORTABLE_SRCS) $(LDFLAGS) -lm -o $@
 
-build/test-http: tests/test_http.c src/http_server.c src/vanilla_cheats.c src/vehicles.c $(PORTABLE_HDRS) build/vehicle_catalog.h | build
+build/test-http: tests/test_http.c $(STREAM_SRCS) src/http_server.c src/vanilla_cheats.c src/vehicles.c $(PORTABLE_HDRS) build/vehicle_catalog.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc -Ibuild $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-stream: tests/test_stream.c tests/stream_world.c tests/stream_world.h $(STREAM_SRCS) $(STREAM_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-garage: tests/test_garage.c src/garage.c src/vehicles.c src/garage.h src/vehicles.h src/cave_ipc.h src/creator_types.h build/vehicle_catalog.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc -Ibuild $(filter %.c,$^) $(LDFLAGS) -o $@
+
+build/test-prop-builds: tests/test_prop_builds.c src/prop_builds.c src/creator_store.c $(CREATOR_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-teleports: tests/test_teleports.c src/teleports.c src/creator_store.c $(CREATOR_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-creator: tests/test_creator.c $(STREAM_SRCS) $(STREAM_HDRS) src/cave_ipc.h src/gta6_offsets.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-cave-r6: tests/test_cave_r6.c tests/cave_fixture.h src/ps5_injector.c src/ps5_injector.h $(POWER_HDRS) src/cave_ipc.h src/creator_types.h src/gta6_offsets.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-cave-r3: tests/test_cave_r3.c tests/cave_fixture.h $(POWER_HDRS) src/cave_ipc.h src/creator_types.h src/gta6_offsets.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $< $(LDFLAGS) -lm -o $@
+
+build/test-cave-sandbox: tests/test_cave_sandbox.c tests/cave_fixture.h $(POWER_HDRS) src/cave_ipc.h src/creator_types.h src/gta6_offsets.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $< $(LDFLAGS) -lm -o $@
+
+build/test-cave-powers: tests/test_cave_powers.c tests/cave_fixture.h $(POWER_HDRS) src/cave_ipc.h src/creator_types.h src/gta6_offsets.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $< $(LDFLAGS) -lm -o $@
+
+build/test-ps5-stream-world: tests/test_ps5_stream_world.c src/ps5_injector.c $(STREAM_SRCS) $(STREAM_HDRS) src/cave_ipc.h src/gta6_offsets.h src/ps5_injector.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+build/test-receiver: tests/stream_receiver.c tests/stream_world.c tests/stream_world.h $(STREAM_SRCS) $(STREAM_HDRS) src/http_server.c src/vehicles.c src/vanilla_cheats.c $(PORTABLE_HDRS) build/vehicle_catalog.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc -Ibuild $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+
+.PHONY: test-stream
+test-stream: test
 
 clean:
 	$(RM) $(ELF) $(SOURCE_BUNDLE) $(SOURCE_BUNDLE).tmp build/game_cave.o build/game_cave.elf build/game_cave.bin $(CAVE_BLOB_HDR) \
 	      build/boot_cave.o build/boot_cave.elf build/boot_cave.bin $(BOOT_BLOB_HDR) \
-	      build/test-phone-menu build/test-addons build/test-player-stats build/test-http build/vehicle_catalog.h
+	      build/test-phone-menu build/test-addons build/test-player-stats build/test-http build/test-stream build/test-ps5-stream-world build/test-cave-powers build/test-garage build/test-cave-sandbox build/test-prop-builds build/test-teleports build/test-cave-r3 build/test-cave-r6 build/test-creator build/test-receiver build/vehicle_catalog.h

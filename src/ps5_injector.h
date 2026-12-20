@@ -4,6 +4,7 @@
 #include "addons.h"
 #include "cave_ipc.h"
 #include "player_stats.h"
+#include "phone_home.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -14,10 +15,13 @@ typedef struct {
     uint64_t cave_addr;
     uint64_t shared_addr;
     uint64_t ui_block_addr;
+    uint64_t stream_block_addr;
     uint64_t orig_pad_read_state;
     uint64_t orig_on_acquire;
     uint64_t cr3;
     uint64_t dmap;
+    PhoneUiOwner ui_owner;
+    bool script_hook_installed;
     bool is_mmap_cave;
     bool attached;
     char last_error[160];
@@ -56,6 +60,22 @@ bool ps5_validate_unlock_states(const uint32_t *ids,
                                 uint32_t *out_indices,
                                 uint32_t *out_entry_count);
 
+bool ps5_cave_layout_valid(uint64_t cave, size_t size, uint64_t shared, bool is_private);
+bool ps5_script_needs_trampoline(uint64_t site, uint64_t target);
+// Validate the stock lock call. Near targets need no trampoline (tramp_va = 0).
+// The hook itself preserves the displaced lock call in both cases.
+bool ps5_build_script_trampoline(uint64_t eboot_base,
+                                 uint64_t site_va,
+                                 uint64_t tramp_va,
+                                 uint64_t target_fn,
+                                 const uint8_t orig_site[5],
+                                 uint8_t out_site_call[5],
+                                 uint8_t out_tramp[CAVE_TRAMP_SIZE]);
+
+bool ps5_hud_candidate(const char *name);
+// Reset the UI snapshot in place. True means the remote HUD slots must stay untouched.
+bool ps5_prepare_ui_block(CaveUiBlock *ui, const HudCandidates *live);
+
 #ifdef __PROSPERO__
 void ps5_injector_set_log(void (*log_fn)(const char *fmt, ...));
 void ps5_injector_terminate_previous(const char *comm_name);
@@ -67,16 +87,15 @@ bool ps5_injector_read_shared(const Ps5GameSession *sess, PhoneShared *out);
 bool ps5_injector_read_game_state(const Ps5GameSession *sess, uint32_t *out_flags);
 size_t ps5_injector_dump_ui_movies(const Ps5GameSession *sess, char *out, size_t cap);
 
-// Scaleform phone UI helpers
-bool ps5_injector_find_phone_movie(const Ps5GameSession *sess, uint64_t *out_obj, uint64_t *out_movie);
+// Scaleform movie discovery and UI helpers
+PhoneUiOwner ps5_injector_ui_owner(const Ps5GameSession *sess);
+// The return value reports a complete HUD scan. A nonzero out_obj identifies the phone.
+bool ps5_injector_find_movies(const Ps5GameSession *sess, uint64_t *out_obj,
+                              uint64_t *out_movie, HudCandidates *hud);
+bool ps5_injector_publish_hud(const Ps5GameSession *sess, const HudCandidates *hud, uint32_t seq);
 bool ps5_injector_init_ui_block(Ps5GameSession *sess, uint64_t ui_block_addr);
 bool ps5_injector_read_ui_telemetry(const Ps5GameSession *sess, CaveUiBlock *out);
-bool ps5_injector_read_phone_home_state(const Ps5GameSession *sess,
-                                        int32_t *out_child_count,
-                                        int *out_selected_app,
-                                        int *out_home_child_idx,
-                                        int hijack_app_idx,
-                                        float out_hijack_box[4]);
+bool ps5_injector_read_phone_home_state(const Ps5GameSession *sess, PhoneHomeSample *out);
 bool ps5_injector_set_native_label_visible(const Ps5GameSession *sess, bool visible);
 bool ps5_injector_write_phone_ui(const Ps5GameSession *sess,
                                  uint64_t target_obj,
@@ -128,6 +147,14 @@ bool ps5_injector_toggle_fps_counter(const Ps5GameSession *sess, bool *out_visib
 // Vanilla Max Muscle & Stamina for Jason and Lucia (layers 1-3 of player_stats.h)
 bool ps5_injector_read_player_stats(const Ps5GameSession *sess, PlayerStatsSnapshot *out);
 bool ps5_injector_apply_max_stats(const Ps5GameSession *sess, PlayerMaxStatsResult *out);
+
+// Live Stream Effects IPC & memory helpers
+bool ps5_injector_init_stream_block(Ps5GameSession *sess, uint64_t stream_block_addr);
+bool ps5_injector_read_stream_ipc(const Ps5GameSession *sess, StreamIpcBlock *out);
+bool ps5_injector_write_stream_ipc_range(const Ps5GameSession *sess, size_t offset,
+                                         const void *src, size_t len);
+bool ps5_injector_read_mem(const Ps5GameSession *sess, uint64_t va, void *dst, size_t len);
+bool ps5_injector_write_mem(const Ps5GameSession *sess, uint64_t va, const void *src, size_t len);
 
 // Command writer to PhoneShared
 bool ps5_injector_write_command(const Ps5GameSession *sess,

@@ -1,11 +1,10 @@
 #include "phone_app.h"
+#include "stream_trigger.h"
+#include "prop_builds.h"
+#include "teleports.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-// Verified live GTA VI phone Scaleform container scales on PPSA38500 01.002.001:
-#define PHONE_SCALE_X (512.0f / 864.0f)
-#define PHONE_SCALE_Y (1024.0f / 1536.0f)
 
 // Measured live A09 (News, row 2 col 1) bounding box in 864x1536 authoring pixels:
 #define NEWS_DEF_X1 (272.0f * PHONE_SCALE_X)
@@ -24,6 +23,7 @@
 
 #define FEEDBACK_SHOW_US UINT64_C(2000000)
 #define STATS_CONFIRM_US UINT64_C(5000000)
+#define HOME_REFRESH_US UINT64_C(250000)
 #define LIGHT_ON  0x28C76Fu
 #define LIGHT_OFF 0xF05255u
 _Static_assert((int)PHONE_VISIBLE_ROWS <= (int)CAVE_UI_MAX_CIRCLES, "one light per visible row");
@@ -273,8 +273,130 @@ const char *phone_app_page_title(PhonePageId page, int param)
         }
     case PHONE_PAGE_PS5PATCHES:   return "GTA VI Patches";
     case PHONE_PAGE_SETTINGS:     return "Settings";
+    case PHONE_PAGE_STREAM:       return "Stream Effects";
+    case PHONE_PAGE_POWERS_HUB:   return "Powers (Beta)";
+    case PHONE_PAGE_POWERS_SELF:  return "Self Powers";
+    case PHONE_PAGE_POWERS_VEH:   return "Vehicle Powers";
+    case PHONE_PAGE_POWERS_COMBAT: return "Combat & Physics";
+    case PHONE_PAGE_POWERS_WORLD: return "World & Time";
+    case PHONE_PAGE_POWERS_CHAOS: return "Chaos & Teleport";
+    case PHONE_PAGE_POWERS_MODELS: return "Models & Peds";
+    case PHONE_PAGE_POWERS_GARAGE: return "Garage & Tuning";
+    case PHONE_PAGE_POWERS_CAMERA: return "Camera & Visuals";
+    case PHONE_PAGE_POWERS_GUNS: return "Fun Guns";
+    case PHONE_PAGE_POWERS_SQUAD: return "QoL & Squad";
+    case PHONE_PAGE_PROPS: return "Props & Ramps";
+    case PHONE_PAGE_TELEPORTS: return "Teleports & Maps";
+    case PHONE_PAGE_MODULES: return "Modules & Alerts";
     default:                      return "Cheats";
     }
+}
+
+// Three switches precede the effects. Keep display, footer and confirmation in the
+// same order, even when the only available action is the plane.
+static int stream_rows(const PhoneAppInput *in, StreamId *rows)
+{
+    if (!in) return 0;
+    int n = 3;
+    if (rows) rows[0] = rows[1] = rows[2] = FX_NONE;
+    for (int i = 0; i < FX_CLEAR; ++i) {
+        StreamId id = i == 0 ? FX_CLEAR : (StreamId)i;
+        if (!stream_available(&in->stream, id)) continue;
+        if (rows) rows[n] = id;
+        ++n;
+    }
+    return n;
+}
+
+static StreamId stream_row(const PhoneAppInput *in, int row)
+{
+    StreamId rows[FX_COUNT + 2];
+    int count = stream_rows(in, rows);
+    return row >= 0 && row < count ? rows[row] : FX_NONE;
+}
+
+typedef struct { CreatorAction op; const char *label; } CreatorRow;
+static const CreatorRow prop_rows[] = {
+    {CREATOR_SPAWN, NULL}, {CREATOR_DELETE_LAST, "Delete last prop"}, {CREATOR_CLEAR, "Clear props"},
+    {CREATOR_SAVE_BUILD, "Save build"}, {CREATOR_LOAD, "Load build"}, {CREATOR_DELETE_BUILD, "Delete build"}
+};
+static const CreatorRow teleport_rows[] = {
+    {CREATOR_PRESET, NULL}, {CREATOR_SAVE_POINT, "Save location"},
+    {CREATOR_SAVED, "Go to location"}, {CREATOR_DELETE_POINT, "Delete location"}
+};
+static const CreatorRow module_rows[] = {
+    {CREATOR_ALLOW_PROPS, "Allow Remote Props"}, {CREATOR_ALLOW_TP, "Allow Remote Teleports"},
+    {CREATOR_BANNER, "Test alert"}, {CREATOR_CUE, "Play cue"}
+};
+#define ROWS(a) (int)(sizeof(a) / sizeof((a)[0]))
+
+static const CreatorRow *creator_row(PhonePageId page, int row)
+{
+    if (row < 0) return NULL;
+    if (page == PHONE_PAGE_PROPS && row < ROWS(prop_rows)) return prop_rows + row;
+    if (page == PHONE_PAGE_TELEPORTS && row < ROWS(teleport_rows)) return teleport_rows + row;
+    if (page == PHONE_PAGE_MODULES && row < ROWS(module_rows)) return module_rows + row;
+    return NULL;
+}
+
+static void creator_input(PhoneApp *app, const PhoneAppInput *in, CreatorAction op,
+                          int delta, bool confirm, PhoneAppOutput *out)
+{
+    int *choice = NULL, n = 0, value = 0;
+    switch (op) {
+    case CREATOR_SPAWN: choice = &app->prop; n = PROP_COUNT; break;
+    case CREATOR_PRESET: choice = &app->place; n = PLACE_COUNT; break;
+    case CREATOR_SAVE_BUILD: case CREATOR_LOAD: case CREATOR_DELETE_BUILD:
+        choice = &app->build_slot; n = PROP_SLOTS; break;
+    case CREATOR_SAVE_POINT: case CREATOR_SAVED: case CREATOR_DELETE_POINT:
+        choice = &app->location_slot; n = TELEPORT_SLOTS; break;
+    case CREATOR_BANNER: choice = &app->banner; n = BANNER_COUNT; break;
+    case CREATOR_CUE: choice = &app->cue; n = CUE_COUNT; break;
+    case CREATOR_ALLOW_PROPS: case CREATOR_ALLOW_TP:
+        value = op == CREATOR_ALLOW_PROPS ? !in->stream.allow_remote_props : !in->stream.allow_remote_teleports;
+        if (delta) { confirm = true; value = delta > 0; }
+        break;
+    default: break;
+    }
+    if (choice) {
+        if (delta) {
+            *choice = (*choice + n + delta) % n;
+            app->dirty = true;
+        }
+        value = *choice + (choice == &app->build_slot || choice == &app->location_slot);
+    }
+    if (confirm) {
+        out->actions |= PHONE_ACT_POWER_CMD;
+        out->power_cmd = POWER_CMD_CREATOR;
+        out->creator_cmd = op;
+        out->power_val = value;
+    }
+}
+
+// Existing rows keep their original indices. The catalog drives all new rows.
+static const struct { PhonePageId page; int original; } power_pages[PG_COUNT] = {
+    [PG_SELF] = {PHONE_PAGE_POWERS_SELF, 6}, [PG_VEH] = {PHONE_PAGE_POWERS_VEH, 5},
+    [PG_COMBAT] = {PHONE_PAGE_POWERS_COMBAT, 0}, [PG_WORLD] = {PHONE_PAGE_POWERS_WORLD, 3},
+    [PG_CHAOS] = {PHONE_PAGE_POWERS_CHAOS, 5},
+    [PG_MODELS] = {PHONE_PAGE_POWERS_MODELS, 0}, [PG_GARAGE] = {PHONE_PAGE_POWERS_GARAGE, 1},
+    [PG_CAMERA] = {PHONE_PAGE_POWERS_CAMERA, 0}, [PG_GUNS] = {PHONE_PAGE_POWERS_GUNS, 0},
+    [PG_SQUAD] = {PHONE_PAGE_POWERS_SQUAD, 0},
+    [PG_PROPS] = {PHONE_PAGE_PROPS, ROWS(prop_rows)},
+    [PG_TELEPORTS] = {PHONE_PAGE_TELEPORTS, ROWS(teleport_rows)},
+    [PG_MODULES] = {PHONE_PAGE_MODULES, ROWS(module_rows) + 1}
+};
+
+static StreamPower power_at(PhonePageId page, int row, int *count)
+{
+    for (PowerGroup g = 0; g < PG_COUNT; ++g) {
+        if (power_pages[g].page != page) continue;
+        int n = power_pages[g].original;
+        for (StreamPower i = 0; i < SP_COUNT; ++i)
+            if (stream_power_specs[i].group == g && n++ == row) return i;
+        if (count) *count = n;
+        break;
+    }
+    return SP_COUNT;
 }
 
 int phone_app_page_row_count(PhonePageId page, int param, const PhoneAppInput *in)
@@ -312,7 +434,28 @@ int phone_app_page_row_count(PhonePageId page, int param, const PhoneAppInput *i
         return in ? addons_ps5patches_items(&in->addons.ps5p, tmp) : 0;
     }
     case PHONE_PAGE_SETTINGS:
-        return 2; // AutoSave Guard + Unlock All Cheats
+        return (in && in->powers.available) ? 4 : 3;
+    case PHONE_PAGE_STREAM:
+        return stream_rows(in, NULL);
+    case PHONE_PAGE_POWERS_HUB:
+        return (in && in->powers.available) ? PG_COUNT + 1 : 0;
+    case PHONE_PAGE_POWERS_SELF:
+    case PHONE_PAGE_POWERS_VEH:
+    case PHONE_PAGE_POWERS_COMBAT:
+    case PHONE_PAGE_POWERS_WORLD:
+    case PHONE_PAGE_POWERS_MODELS:
+    case PHONE_PAGE_POWERS_GARAGE:
+    case PHONE_PAGE_POWERS_CAMERA:
+    case PHONE_PAGE_POWERS_GUNS:
+    case PHONE_PAGE_POWERS_SQUAD:
+    case PHONE_PAGE_PROPS:
+    case PHONE_PAGE_TELEPORTS:
+    case PHONE_PAGE_MODULES:
+    case PHONE_PAGE_POWERS_CHAOS: {
+        int count = 0;
+        if (in && in->powers.available) power_at(page, -1, &count);
+        return count;
+    }
     default:
         return 0;
     }
@@ -413,6 +556,10 @@ static bool nav_pop(PhoneApp *app)
 void phone_app_init(PhoneApp *app)
 {
     memset(app, 0, sizeof(*app));
+    app->slow_percent = 35;
+    app->animal_count = 3;
+    app->boost_percent = 25;
+    app->garage_slot = 1;
     app->font_id = 14;      // GTA VI robin_pro_bold (crisp app menu headers/rows)
     app->pill_font_id = 15; // GTA VI robin_pro_regular (matches unbolded stock app pill names)
     app->depth = 1;
@@ -536,7 +683,7 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
             app->feedback_vehicle_id != VEHICLE_ID_NONE) {
             app->app_open = false;
             app->icon_focused = false;
-            app->focus_leave_until_us = 0u;
+            app->focus_until_us = 0u;
             nav_reset_root(app);
             app->feedback_cheat_id = VCHEAT_ID_NONE;
             app->feedback_vehicle_id = VEHICLE_ID_NONE;
@@ -554,15 +701,32 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
 
     if (!prev_phone) {
         app->icon_focused = false;
-        app->focus_leave_until_us = 0u;
+        app->focus_until_us = 0u;
         nav_reset_root(app);
         app->dirty = true;
         app->ui_revision++;
-    } else if (prev_home != in->on_home_screen) {
-        if (!in->on_home_screen)
-            app->focus_leave_until_us = 0u;
+    } else if (prev_home != app->on_home_screen) {
+        if (!app->on_home_screen)
+            app->focus_until_us = 0u;
         app->dirty = true;
         app->ui_revision++;
+    }
+
+    if (in->pause_map) {
+        // The map fades out over the live phone. Keep the phone painted,
+        // but give the map all input and consume no edges on its behalf.
+        app->hold_btn = 0;
+        app->mask_circle_until_release = false;
+        app->mask_cross_until_release = false;
+        if (app->stats_confirm_until_us) {
+            app->stats_confirm_until_us = 0;
+            app->dirty = true;
+        }
+        if (app->app_open) {
+            out.ui_dirty = app->dirty;
+            app->dirty = false;
+            return out;
+        }
     }
 
     if (app->mask_circle_until_release) {
@@ -583,23 +747,24 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
         const uint32_t dpad_any = GAME_PAD_UP | GAME_PAD_DOWN | GAME_PAD_LEFT | GAME_PAD_RIGHT;
         bool native_on_hijack = in->on_home_screen && (in->native_selected_app == PHONE_HIJACK_APP_IDX);
 
-        // Keep H14 hidden across the 1-2 frame animation gap until GTA VI lands on another stock app!
-        if (in->native_selected_app >= 0 && in->native_selected_app != PHONE_HIJACK_APP_IDX)
-            app->focus_leave_until_us = 0u;
+        // Scaleform can briefly report a tie as the grid settles. Keep the
+        // highlighted wand and Cross together, but never follow a move to a
+        // different app. A confirmed selection takes effect on this frame.
+        if (!in->on_home_screen || (in->native_selected_app >= 0 && !native_on_hijack))
+            app->focus_until_us = 0u;
+        else if (native_on_hijack || (in->pause_map && prev_focused))
+            app->focus_until_us = in->now_us + PHONE_HOME_GRACE_US;
 
-        if (app->icon_focused &&
-            ((pressed & dpad_any) != 0u || in->native_selected_app < 0))
-            app->focus_leave_until_us = in->now_us + UINT64_C(220000);
-
-        bool leaving = (app->focus_leave_until_us != 0u && in->now_us < app->focus_leave_until_us);
-        bool focused_now = native_on_hijack && !leaving;
+        bool gap = in->native_selected_app < 0 && in->now_us < app->focus_until_us;
+        bool focused_now = native_on_hijack ||
+                           (gap && prev_focused && (in->pause_map || !(buttons & dpad_any)));
         app->icon_focused = focused_now;
         if (focused_now != prev_focused) {
             app->dirty = true;
             app->ui_revision++;
         }
 
-        if (focused_now) {
+        if (focused_now && !in->pause_map) {
             out.pad_block_mask |= GAME_PAD_CROSS;
             if (pressed & GAME_PAD_CROSS) {
                 app->app_open = true;
@@ -617,7 +782,15 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
         }
 
         out.hide_native_label = (!app->app_open && app->on_home_screen &&
-                                 (app->icon_focused || native_on_hijack || leaving));
+                                 (app->icon_focused || gap));
+        // The vector icon can disappear independently of the label, with
+        // no selection or layout change to request another draw.
+        if (app->on_home_screen && !app->app_open && !in->pause_map) {
+            if (in->now_us - app->last_home_draw_us >= HOME_REFRESH_US)
+                app->dirty = true;
+            if (app->dirty)
+                app->last_home_draw_us = in->now_us;
+        }
         out.ui_dirty = app->dirty;
         app->dirty = false;
         return out;
@@ -645,6 +818,14 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
 
     PhoneNavFrame *frame = cur_frame(app);
     int row_count = phone_app_page_row_count(frame->page, frame->param, in);
+    // A capability change can put a different action under an incoming press.
+    if (frame->page == PHONE_PAGE_STREAM && frame->param != (int)in->stream.supported) {
+        frame->param = (int)in->stream.supported;
+        frame->selected_row = 0;
+        app->hold_btn = 0;
+        app->dirty = true;
+        pressed &= GAME_PAD_CIRCLE;
+    }
     sync_frame_scroll(frame, row_count);
 
     // Never apply input intended for a vanished row to the page beneath it.
@@ -673,7 +854,8 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
         } else {
             app->app_open = false;
             app->icon_focused = in->on_home_screen && (in->native_selected_app == PHONE_HIJACK_APP_IDX);
-            app->focus_leave_until_us = 0u;
+            app->last_home_draw_us = in->now_us;
+            app->focus_until_us = app->icon_focused ? in->now_us + PHONE_HOME_GRACE_US : 0u;
             app->dirty = true;
             app->ui_revision++;
             out.actions |= PHONE_ACT_CLOSED;
@@ -715,7 +897,69 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
     bool confirm = (pressed & GAME_PAD_CROSS) != 0u;
     int sel = frame->selected_row;
 
-    switch (frame->page) {
+    StreamPower power = power_at(frame->page, sel, NULL);
+    if (frame->page == PHONE_PAGE_POWERS_GARAGE && in->powers.available &&
+        (sel == 0 || power == SP_SPAWN_GARAGE_CAR) && delta) {
+        app->garage_slot = 1 + (app->garage_slot - 1 + GARAGE_SLOTS + delta) % GARAGE_SLOTS;
+        app->dirty = true;
+    }
+    const CreatorRow *row = creator_row(frame->page, sel);
+    if (frame->page == PHONE_PAGE_MODULES && sel == ROWS(module_rows) && in->powers.available) {
+        if (confirm) {
+            out.actions |= PHONE_ACT_POWER_CMD;
+            out.power_cmd = POWER_CMD_TOAST;
+        }
+    } else if (row && in->powers.available) {
+        creator_input(app, in, row->op, delta, confirm, &out);
+    } else if (frame->page == PHONE_PAGE_POWERS_GARAGE && in->powers.available && sel == 0) {
+        if (confirm) {
+            out.actions |= PHONE_ACT_POWER_CMD;
+            out.power_cmd = POWER_CMD_SAVE_GARAGE;
+            out.power_val = app->garage_slot;
+        }
+    } else if (power != SP_COUNT && in->powers.available) {
+        if (power == SP_CAR_TRICK && delta) {
+            app->trick_index = (app->trick_index + TRICK_COUNT + delta) % TRICK_COUNT;
+            app->dirty = true;
+        } else if (power == SP_SLOW_MOTION && delta) {
+            app->slow_percent += 5 * delta;
+            if (app->slow_percent < 10) app->slow_percent = 10;
+            if (app->slow_percent > 100) app->slow_percent = 100;
+            app->dirty = true;
+        } else if (power == SP_RAINING_ANIMALS && delta) {
+            app->animal_count = 1 + (app->animal_count + 3 + delta) % 4;
+            app->dirty = true;
+        } else if (power == SP_SWAP_ANIMAL && delta) {
+            app->animal = (app->animal + ANIMAL_COUNT + delta) % ANIMAL_COUNT;
+            app->dirty = true;
+        } else if (power == SP_VEHICLE_WRAP && delta) {
+            app->wrap = (app->wrap + WRAP_COUNT + delta) % WRAP_COUNT;
+            app->dirty = true;
+        } else if (power == SP_VEHICLE_STANCE && delta) {
+            app->stance = (app->stance + STANCE_COUNT + delta) % STANCE_COUNT;
+            app->dirty = true;
+        } else if (power == SP_SCREEN_GRADING && delta) {
+            app->grade = (app->grade + GRADE_COUNT + delta) % GRADE_COUNT;
+            app->dirty = true;
+        } else if (power == SP_TOP_SPEED_BOOST && delta) {
+            app->boost_percent = 5 + (app->boost_percent - 5 + 100 + 5 * delta) % 100;
+            app->dirty = true;
+        }
+        if (confirm) {
+            out.actions |= PHONE_ACT_POWER_CMD;
+            out.power_cmd = POWER_CMD_STREAM;
+            out.power_id = power;
+            out.power_val = power == SP_CAR_TRICK ? app->trick_index :
+                            power == SP_SLOW_MOTION ? app->slow_percent :
+                            power == SP_RAINING_ANIMALS ? app->animal_count :
+                            power == SP_SWAP_ANIMAL ? app->animal :
+                            power == SP_VEHICLE_WRAP ? app->wrap :
+                            power == SP_VEHICLE_STANCE ? app->stance :
+                            power == SP_SCREEN_GRADING ? app->grade :
+                            power == SP_TOP_SPEED_BOOST ? app->boost_percent :
+                            power == SP_SPAWN_GARAGE_CAR ? app->garage_slot : 0;
+        }
+    } else switch (frame->page) {
     case PHONE_PAGE_ROOT:
         if (confirm && sel >= 0 && sel < row_count) {
             switch ((RootItemId)(first_root_item(in) + sel)) {
@@ -1007,8 +1251,37 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
         }
         break;
 
+    case PHONE_PAGE_STREAM:
+        if (sel == 0) {
+            if (confirm) {
+                out.actions |= PHONE_ACT_STREAM_SWITCH;
+                out.allow_stream = !in->stream.remote;
+            }
+        } else if (sel == 1) {
+            if (confirm || delta) {
+                out.actions |= PHONE_ACT_NAMETAGS;
+                out.nametags_enabled = confirm ? !in->nametags_enabled : delta > 0;
+            }
+        } else if (sel == 2) {
+            if (confirm || delta) {
+                out.actions |= PHONE_ACT_OVERLAY;
+                out.overlay_enabled = confirm ? !in->overlay_enabled : delta > 0;
+            }
+        } else if (confirm) {
+            StreamId id = stream_row(in, sel);
+            if (stream_available(&in->stream, id) && !(id == FX_PLANE && in->plane_wait) &&
+                (id == FX_CLEAR ? (in->stream.seconds != 0 || in->powers.available) : (!in->stream.active && !is_busy))) {
+                out.actions |= PHONE_ACT_STREAM_RUN;
+                out.stream_id = id;
+            }
+        }
+        break;
     case PHONE_PAGE_SETTINGS:
-        if (confirm || delta != 0) {
+        if (sel == 2 && confirm) {
+            nav_push(app, PHONE_PAGE_STREAM, (int)in->stream.supported);
+        } else if (sel == 3 && confirm && in->powers.available) {
+            nav_push(app, PHONE_PAGE_POWERS_HUB, 0);
+        } else if (confirm || delta != 0) {
             if (sel == 0) {
                 if (confirm || (delta > 0 && !in->save_guard_enabled) || (delta < 0 && in->save_guard_enabled)) {
                     out.want_save_guard = confirm ? !in->save_guard_enabled : (delta > 0);
@@ -1021,6 +1294,108 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
                     out.actions |= PHONE_ACT_CHEAT_UNLOCK_TOG;
                     app->dirty = true;
                 }
+            }
+        }
+        break;
+
+    case PHONE_PAGE_POWERS_HUB:
+        if (confirm && in->powers.available) {
+            if (sel >= 0 && sel < PG_COUNT) nav_push(app, power_pages[sel].page, 0);
+            else if (sel == PG_COUNT) {
+                out.actions |= PHONE_ACT_STREAM_RUN;
+                out.stream_id = FX_CLEAR;
+            }
+        }
+        break;
+
+    case PHONE_PAGE_POWERS_SELF:
+        if (in->powers.available && (confirm || delta != 0)) {
+            if (sel == 0) {
+                int next = (in->powers.super_jump_tier + (delta < 0 ? 3 : 1)) % 4;
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_SUPER_JUMP;
+                out.power_val = next;
+                app->dirty = true;
+            } else if (sel == 1) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_NEVER_WANTED;
+                out.power_val = confirm ? !in->powers.never_wanted : (delta > 0);
+                app->dirty = true;
+            } else if (sel == 2 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_WANTED_STARS;
+                out.power_val = 5;
+            } else if (sel == 3 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_WANTED_STARS;
+                out.power_val = 0;
+            } else if (sel == 4) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_NO_RAGDOLL;
+                out.power_val = confirm ? !in->powers.no_ragdoll : (delta > 0);
+                app->dirty = true;
+            } else if (sel == 5 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_HEAL;
+            }
+        }
+        break;
+
+    case PHONE_PAGE_POWERS_VEH:
+        if (in->powers.available && (confirm || delta != 0)) {
+            if (sel == 0 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_RANDOM_PAINT;
+            } else if (sel == 1) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_RAINBOW_CAR;
+                out.power_val = confirm ? !in->powers.rainbow_car : (delta > 0);
+                app->dirty = true;
+            } else if (sel == 2 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_VEH_BOOST;
+            } else if (sel == 3 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_VEH_HOP;
+            } else if (sel == 4 && confirm) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_DESPAWN_VEH;
+            }
+        }
+        break;
+
+    case PHONE_PAGE_POWERS_WORLD:
+        if (in->powers.available && (confirm || delta != 0)) {
+            if (sel == 0) {
+                int next = (in->powers.weather_idx + (delta < 0 ? 5 : 1)) % 6;
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_WEATHER;
+                out.power_val = next;
+                app->dirty = true;
+            } else if (sel == 1) {
+                int next = (in->powers.time_idx + (delta < 0 ? 3 : 1)) % 4;
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_TIME;
+                out.power_val = next;
+                app->dirty = true;
+            } else if (sel == 2) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = POWER_CMD_FREEZE_TIME;
+                out.power_val = confirm ? !in->powers.time_freeze : (delta > 0);
+                app->dirty = true;
+            }
+        }
+        break;
+
+    case PHONE_PAGE_POWERS_CHAOS:
+        if (in->powers.available && confirm) {
+            static const PowerCmdKind cmds[5] = {
+                POWER_CMD_TP_WAYPOINT, POWER_CMD_SKYDIVE, POWER_CMD_LAUNCH_TRAFFIC,
+                POWER_CMD_SPAWN_GUARD, POWER_CMD_DESPAWN_GUARDS
+            };
+            if (sel >= 0 && sel < 5) {
+                out.actions |= PHONE_ACT_POWER_CMD;
+                out.power_cmd = cmds[sel];
             }
         }
         break;
@@ -1216,7 +1591,69 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
         bool use_compact_lbl = false;
         int label_size = 0; // 0 = standard or compact size
 
-        switch (page) {
+        StreamPower power = power_at(page, r, NULL);
+        const CreatorRow *row = creator_row(page, r);
+        if (page == PHONE_PAGE_MODULES && r == ROWS(module_rows)) {
+            label = "Test toast";
+            snprintf(val_txt, sizeof(val_txt), "Run");
+        } else if (row) {
+            label = row->label;
+            switch (row->op) {
+            case CREATOR_SPAWN:
+                label = prop_labels[app->prop];
+                snprintf(val_txt, sizeof(val_txt), "Spawn");
+                break;
+            case CREATOR_PRESET:
+                label = place_labels[app->place];
+                snprintf(val_txt, sizeof(val_txt), "Go");
+                break;
+            case CREATOR_DELETE_LAST: case CREATOR_CLEAR:
+                snprintf(val_txt, sizeof(val_txt), "Run");
+                break;
+            case CREATOR_ALLOW_PROPS: case CREATOR_ALLOW_TP:
+                light = row->op == CREATOR_ALLOW_PROPS ? in->stream.allow_remote_props :
+                                                         in->stream.allow_remote_teleports;
+                label_size = row->op == CREATOR_ALLOW_PROPS ? 25 : 22;
+                snprintf(val_txt, sizeof(val_txt), "%s", light ? "On" : "Off");
+                break;
+            case CREATOR_BANNER: case CREATOR_CUE:
+                snprintf(val_txt, sizeof(val_txt), "%s", row->op == CREATOR_BANNER ?
+                         stream_banners[app->banner] : stream_cues[app->cue]);
+                break;
+            default:
+                snprintf(val_txt, sizeof(val_txt), "#%d", 1 + (page == PHONE_PAGE_PROPS ?
+                         app->build_slot : app->location_slot));
+                break;
+            }
+        } else if (power != SP_COUNT) {
+            const StreamPowerSpec *spec = &stream_power_specs[power];
+            label = spec->label;
+            use_compact_lbl = true;
+            if (power == SP_CAR_TRICK) {
+                static const char *const tricks[TRICK_COUNT] = {"360", "Frontflip", "Wheelie"};
+                snprintf(val_txt, sizeof(val_txt), "%s", tricks[app->trick_index]);
+            } else if (power == SP_SLOW_MOTION) {
+                snprintf(val_txt, sizeof(val_txt), "%d%%", app->slow_percent);
+            } else if (power == SP_RAINING_ANIMALS) {
+                snprintf(val_txt, sizeof(val_txt), "x%d", app->animal_count);
+            } else if (power == SP_SWAP_ANIMAL) {
+                snprintf(val_txt, sizeof(val_txt), "%s", stream_animals[app->animal]);
+            } else if (power == SP_VEHICLE_WRAP) {
+                snprintf(val_txt, sizeof(val_txt), "%s", stream_wraps[app->wrap]);
+            } else if (power == SP_VEHICLE_STANCE) {
+                snprintf(val_txt, sizeof(val_txt), "%s", stream_stances[app->stance]);
+            } else if (power == SP_SCREEN_GRADING) {
+                snprintf(val_txt, sizeof(val_txt), "%s", stream_grades[app->grade]);
+            } else if (power == SP_TOP_SPEED_BOOST) {
+                snprintf(val_txt, sizeof(val_txt), "+%d%%", app->boost_percent);
+            } else if (power == SP_SPAWN_GARAGE_CAR) {
+                snprintf(val_txt, sizeof(val_txt), "#%d", app->garage_slot);
+            } else if (power == SP_FREE_CAM) {
+                snprintf(val_txt, sizeof(val_txt), "%s", in->powers.free_cam ? "Stop" : "Start");
+            } else if (spec->duration_ms) {
+                snprintf(val_txt, sizeof(val_txt), "%u s", spec->duration_ms / 1000u);
+            } else snprintf(val_txt, sizeof(val_txt), "Run");
+        } else switch (page) {
         case PHONE_PAGE_ROOT:
             switch ((RootItemId)(first_root_item(in) + r)) {
             case ROOT_ITEM_INSTANT:
@@ -1249,8 +1686,8 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             }
             case ROOT_ITEM_SETTINGS:
                 label = "Settings";
-                light = in->save_guard_enabled || in->cheat_unlock_enabled;
-                snprintf(val_txt, sizeof(val_txt), "2 >");
+                light = in->save_guard_enabled || in->cheat_unlock_enabled || in->stream.remote;
+                snprintf(val_txt, sizeof(val_txt), "%d >", phone_app_page_row_count(PHONE_PAGE_SETTINGS, 0, in));
                 break;
             }
             break;
@@ -1804,6 +2241,32 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             }
             break;
 
+        case PHONE_PAGE_STREAM:
+            if (r == 0) {
+                label = "Allow stream";
+                light = in->stream.remote;
+                snprintf(val_txt, sizeof(val_txt), "%s", in->stream.remote ? "On" : "Off");
+            } else if (r == 1 || r == 2) {
+                label = r == 1 ? "3D Donor Tags" : "In-Game Overlay";
+                light = r == 1 ? in->nametags_enabled : in->overlay_enabled;
+                snprintf(val_txt, sizeof(val_txt), "%s", light ? "On" : "Off");
+            } else {
+                StreamId id = stream_row(in, r);
+                label = stream_labels[id].label;
+                if (id == in->stream.active) {
+                    light = 1;
+                    if (in->stream.phase == FX_STARTING) snprintf(val_txt, sizeof(val_txt), "Wait");
+                    else if (in->stream.seconds) snprintf(val_txt, sizeof(val_txt), "%us", in->stream.seconds);
+                    else snprintf(val_txt, sizeof(val_txt), "Undo");
+                } else if (id == FX_PLANE && in->plane_wait) {
+                    snprintf(val_txt, sizeof(val_txt), "%us", in->plane_wait);
+                } else {
+                    const char *hint = id == FX_CLEAR ? (in->stream.seconds || in->powers.available ? "Stop" : in->stream.active ? "Wait" : "Idle") :
+                        in->stream.active ? "Busy" : "Run";
+                    snprintf(val_txt, sizeof(val_txt), "%s", hint);
+                }
+            }
+            break;
         case PHONE_PAGE_SETTINGS:
             pill_bg = true;
             if (r == 0) {
@@ -1811,6 +2274,15 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 snprintf(val_txt, sizeof(val_txt), "%s", in->save_guard_enabled ? "On" : "Off");
                 pcol = in->save_guard_enabled ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = in->save_guard_enabled ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
+            } else if (r == 2) {
+                label = "Stream Effects";
+                light = in->stream.remote;
+                pill_bg = false;
+                snprintf(val_txt, sizeof(val_txt), "%s >", in->stream.remote ? "On" : "Off");
+            } else if (r == 3) {
+                label = "Powers (Beta)";
+                pill_bg = false;
+                snprintf(val_txt, sizeof(val_txt), "Open >");
             } else {
                 label = "Unlock All Cheats";
                 use_compact_lbl = true;
@@ -1818,6 +2290,83 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 pcol = in->cheat_unlock_enabled ? 0x157443u : (is_sel ? 0xC8CCD6u : 0x2C2E38u);
                 tcol = in->cheat_unlock_enabled ? "FFFFFF" : (is_sel ? "111216" : "A1A5B0");
             }
+            break;
+
+        case PHONE_PAGE_POWERS_GARAGE:
+            label = "Save current car";
+            snprintf(val_txt, sizeof(val_txt), "#%d", app->garage_slot);
+            break;
+        case PHONE_PAGE_POWERS_HUB: {
+            if (r >= 0 && r < PG_COUNT) {
+                PhonePageId sub = power_pages[r].page;
+                label = phone_app_page_title(sub, 0);
+                snprintf(val_txt, sizeof(val_txt), "%d >", phone_app_page_row_count(sub, 0, in));
+            } else {
+                label = "Emergency Stop";
+                snprintf(val_txt, sizeof(val_txt), "Clear");
+            }
+            break;
+        }
+        case PHONE_PAGE_POWERS_SELF: {
+            static const char *const sj_lbl[4] = { "Off", "6 m", "12 m", "20 m" };
+            if (r == 0) {
+                label = "Super Jump";
+                int t = in->powers.super_jump_tier & 3;
+                light = t > 0;
+                snprintf(val_txt, sizeof(val_txt), "%s", sj_lbl[t]);
+            } else if (r == 1) {
+                label = "Never Wanted";
+                light = in->powers.never_wanted;
+                snprintf(val_txt, sizeof(val_txt), "%s", in->powers.never_wanted ? "On" : "Off");
+            } else if (r == 2) {
+                label = "5-Star Wanted";
+                snprintf(val_txt, sizeof(val_txt), "Run");
+            } else if (r == 3) {
+                label = "Clear Wanted";
+                snprintf(val_txt, sizeof(val_txt), "Run");
+            } else if (r == 4) {
+                label = "No Ragdoll";
+                light = in->powers.no_ragdoll;
+                snprintf(val_txt, sizeof(val_txt), "%s", in->powers.no_ragdoll ? "On" : "Off");
+            } else if (r == 5) {
+                label = "Heal Player";
+                snprintf(val_txt, sizeof(val_txt), "Run");
+            }
+            break;
+        }
+        case PHONE_PAGE_POWERS_VEH:
+            if (r == 0) { label = "Random Car Paint"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            else if (r == 1) {
+                label = "Rainbow Car";
+                light = in->powers.rainbow_car;
+                snprintf(val_txt, sizeof(val_txt), "%s", in->powers.rainbow_car ? "On" : "Off");
+            }
+            else if (r == 2) { label = "Nitro Boost"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            else if (r == 3) { label = "Vehicle Hop"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            else if (r == 4) { label = "Despawn Last Car"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            break;
+        case PHONE_PAGE_POWERS_WORLD: {
+            static const char *const w_lbl[6] = { "Sunny", "Clear", "Rain", "Thunder", "Hurricane", "Fog" };
+            static const char *const t_lbl[4] = { "Dawn", "Noon", "Sunset", "Night" };
+            if (r == 0) {
+                label = "Weather";
+                snprintf(val_txt, sizeof(val_txt), "%s", w_lbl[in->powers.weather_idx % 6]);
+            } else if (r == 1) {
+                label = "Time of Day";
+                snprintf(val_txt, sizeof(val_txt), "%s", t_lbl[in->powers.time_idx % 4]);
+            } else if (r == 2) {
+                label = "Freeze Time";
+                light = in->powers.time_freeze;
+                snprintf(val_txt, sizeof(val_txt), "%s", in->powers.time_freeze ? "On" : "Off");
+            }
+            break;
+        }
+        case PHONE_PAGE_POWERS_CHAOS:
+            if (r == 0) { label = "Teleport Waypoint"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            else if (r == 1) { label = "Skydive Drop"; snprintf(val_txt, sizeof(val_txt), "+200m"); }
+            else if (r == 2) { label = "Launch Traffic"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            else if (r == 3) { label = "Spawn Bodyguard"; snprintf(val_txt, sizeof(val_txt), "Run"); }
+            else if (r == 4) { label = "Clear Bodyguards"; snprintf(val_txt, sizeof(val_txt), "Run"); }
             break;
 
         default:
@@ -1857,7 +2406,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 slider_slot++;
             }
         } else {
-            int value_size = strlen(val_txt) >= 6 ? 26 : 30;
+            int value_size = strlen(val_txt) >= 8 ? 22 : strlen(val_txt) >= 6 ? 26 : 30;
             set_text(&slots[15 + v], sx + 326.0f, ry + 26.0f, 114.0f, 62.0f, fid, "center", value_size,
                      tcol, val_txt, pill_bg, pcol, 1.0f);
         }
@@ -1926,10 +2475,80 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
     } else if (in->busy_cheat_id != VCHEAT_ID_NONE) {
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 28,
                  "F59E0B", "Entering Cheat Code...", true, 0x16171Du, 1.0f);
+    } else if (page == PHONE_PAGE_STREAM) {
+        StreamId selected = stream_row(in, sel);
+        bool restoring = in->stream.phase == FX_RESTORING;
+        const char *note = restoring && in->stream.active == FX_WATER ? "Checking original water level" :
+            restoring && in->stream.active == FX_DOG ? "Restoring. Stay on dry ground" :
+            restoring ? "Checking original weather" :
+            in->stream.phase == FX_STARTING ? "Waiting for the game" :
+            sel == 0 && in->stream.remote && !in->stream.supported ? "Stream on. Plane only" :
+            sel == 0 ? "Allow local network requests" :
+            sel == 1 ? "Names above cars and bodyguards" :
+            sel == 2 ? "Show donor messages on the HUD" :
+            selected == FX_CLEAR ? "Stops active effects and powers" :
+            selected == FX_PLANE ? "Spawns one plane. Stays in game" :
+            selected == FX_WATER ? "Dry shore. +2 m for 10 seconds" :
+            selected == FX_HURRICANE ? "Storm for 15 seconds" :
+            selected == FX_DOG ? "Stand on dry ground. Lasts 12s" :
+            "On foot near cars. Lasts 8s";
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 24,
+                 restoring ? "F59E0B" : "D1D5DB", note, true, 0x16171Du, 1.0f);
     } else if (page == PHONE_PAGE_SETTINGS) {
+        const char *snote = sel == 3 ? "Beta self, vehicle, world & chaos powers" :
+                            sel == 2 ? "Test effects or allow LAN access" :
+                            sel ? "Unlocks codes for this session" : "Clears the cheat save block";
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 25,
-                 "D1D5DB", sel ? "Unlocks codes for this session" : "Clears the cheat save block",
-                 true, 0x16171Du, 1.0f);
+                 "D1D5DB", snote, true, 0x16171Du, 1.0f);
+    } else if (page == PHONE_PAGE_PROPS || page == PHONE_PAGE_TELEPORTS || page == PHONE_PAGE_MODULES) {
+        const char *note;
+        if (page == PHONE_PAGE_MODULES)
+            note = sel == ROWS(module_rows) ? "X shows a four-second message" :
+                   sel < 2 ? (in->stream.remote ? "X switches remote access" : "Allow stream is off") :
+                             "Left / Right to choose, X to test";
+        else if (page == PHONE_PAGE_TELEPORTS && sel == 0)
+            note = "Left / Right to choose, X to go";
+        else if (page == PHONE_PAGE_PROPS && sel < 3)
+            note = sel == 0 ? "Choose a prop. X spawns it ahead" : "Only your tracked props are removed";
+        else {
+            if (page == PHONE_PAGE_PROPS)
+                snprintf(tele, sizeof(tele), "Build %d, %u props. Left / Right slot",
+                         app->build_slot+1, (unsigned)in->powers.build_counts[app->build_slot]);
+            else
+                snprintf(tele, sizeof(tele), "Slot %d %s. Left / Right slot", app->location_slot+1,
+                         in->powers.location_used[app->location_slot] ? "saved" : "empty");
+            note = tele;
+        }
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 24,
+                 "D1D5DB", note, true, 0x16171Du, 1.0f);
+    } else if (page == PHONE_PAGE_POWERS_HUB || page == PHONE_PAGE_POWERS_SELF ||
+               page == PHONE_PAGE_POWERS_VEH || page == PHONE_PAGE_POWERS_COMBAT ||
+               page == PHONE_PAGE_POWERS_WORLD ||
+               page == PHONE_PAGE_POWERS_CHAOS || page == PHONE_PAGE_POWERS_MODELS ||
+               page == PHONE_PAGE_POWERS_GARAGE || page == PHONE_PAGE_POWERS_CAMERA ||
+               page == PHONE_PAGE_POWERS_GUNS || page == PHONE_PAGE_POWERS_SQUAD) {
+        StreamPower id = power_at(page, sel, NULL);
+        char slot_note[80];
+        const VehicleEntry *car = app->garage_slot >= 1 && app->garage_slot <= GARAGE_SLOTS ?
+            vehicle_by_id(in->powers.garage_ids[app->garage_slot - 1]) : NULL;
+        snprintf(slot_note, sizeof(slot_note), "Slot %d: %.28s", app->garage_slot, car ? car->name : "Empty");
+        const char *note = page == PHONE_PAGE_POWERS_GARAGE && (sel == 0 || id == SP_SPAWN_GARAGE_CAR) ? slot_note :
+                           id == SP_SWAP_ANIMAL ? "Left / Right animal, X for 12 s" :
+                           id == SP_VEHICLE_WRAP ? "Left / Right style, X to apply" :
+                           id == SP_VEHICLE_STANCE ? "Left / Right height, X for 20 s" :
+                           id == SP_TOP_SPEED_BOOST ? "Left / Right boost, X for 20 s" :
+                           id == SP_SCREEN_GRADING ? "Left / Right filter, X to apply" :
+                           id == SP_FREE_CAM ? "D-pad move, L1/R1 lift, O exit" :
+                           id == SP_GRAVITY_GUN ? "Hold L2 to grab, R2 to throw" :
+                           id == SP_SLOW_MOTION ? "Left / Right speed, X for 10 s" :
+                           id == SP_RAINING_ANIMALS ? "Left / Right count, X for 15 s" :
+                           id == SP_CAR_TRICK ? "Left / Right trick, X to perform" :
+                           id == SP_SUICIDE ? "X kills your character immediately" :
+                           id == SP_EXPLODE_VEHICLE ? "X destroys your current or last car" :
+                           id == SP_RANDOM_OUTFIT ? "X picks a new story outfit" :
+                           "Emergency Stop ends timed powers";
+        set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 24,
+                 "D1D5DB", note, true, 0x16171Du, 1.0f);
     } else if (in->save_guard_enabled && in->cheat_unlock_enabled) {
         set_text(&slots[29], sx, 816.0f, sw, 68.0f, fid, "center", 26,
                  "34C759", "Save Guard ON  |  Cheats Unlocked", true, 0x16171Du, 1.0f);
@@ -1962,6 +2581,15 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
         hint = row_count > PHONE_VISIBLE_ROWS ? "X Open   L/R Page   O Back" : "X Open   O Back";
     else if (page == PHONE_PAGE_CHEAT_CAT && row_count > PHONE_VISIBLE_ROWS)
         hint = "X Use   L/R Page   O Back";
+    else if (page == PHONE_PAGE_STREAM) {
+        StreamId selected = stream_row(in, sel);
+        bool busy = is_busy || in->stream.active || (selected == FX_PLANE && in->plane_wait);
+        hint = sel < 3 ? "X Toggle   O Back" :
+            selected == FX_CLEAR ? (in->stream.seconds || in->powers.available ? "X Clear   O Back" : "O Back") :
+            busy ? "O Back" : "X Run   O Back";
+    }
+    else if (page == PHONE_PAGE_SETTINGS && (sel == 2 || sel == 3))
+        hint = "X Open   O Back";
     else if (page == PHONE_PAGE_SETTINGS || page == PHONE_PAGE_FLY_CONTROLS)
         hint = "X / L-R Toggle   O Back";
     else if (page == PHONE_PAGE_FLY_TUNING || page == PHONE_PAGE_DIRECT_CF ||

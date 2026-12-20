@@ -2,16 +2,13 @@
 #define PHONE_APP_H
 
 #include "addons.h"
+#include "stream_effects.h"
 #include "cave_ipc.h"
+#include "phone_home.h"
 #include "vanilla_cheats.h"
 #include "vehicles.h"
 #include <stdbool.h>
 #include <stdint.h>
-
-// Stock phone app index replaced on the home screen (verified live on PPSA38500 01.002.001:
-// A09 = row 2, col 1 = News app). Hijacking News preserves 100% native home-screen navigation,
-// single selection highlight, and leaves Reminders/Settings/all other stock apps untouched.
-#define PHONE_HIJACK_APP_IDX 9
 
 enum {
     PHONE_VISIBLE_ROWS = 5,
@@ -38,7 +35,22 @@ typedef enum {
     PHONE_PAGE_VIPATCH_HUB,
     PHONE_PAGE_VIPATCH_SUB,   // param = ViPatchSubmenu
     PHONE_PAGE_PS5PATCHES,
-    PHONE_PAGE_SETTINGS,      // Opt-in toggles: AutoSave Guard & Unlock All Cheats
+    PHONE_PAGE_SETTINGS,      // Session preferences and Stream Effects
+    PHONE_PAGE_STREAM,
+    PHONE_PAGE_POWERS_HUB,
+    PHONE_PAGE_POWERS_SELF,
+    PHONE_PAGE_POWERS_VEH,
+    PHONE_PAGE_POWERS_WORLD,
+    PHONE_PAGE_POWERS_CHAOS,
+    PHONE_PAGE_POWERS_COMBAT,
+    PHONE_PAGE_POWERS_MODELS,
+    PHONE_PAGE_POWERS_GARAGE,
+    PHONE_PAGE_POWERS_CAMERA,
+    PHONE_PAGE_POWERS_GUNS,
+    PHONE_PAGE_POWERS_SQUAD,
+    PHONE_PAGE_PROPS,
+    PHONE_PAGE_TELEPORTS,
+    PHONE_PAGE_MODULES,
     PHONE_PAGE_COUNT
 } PhonePageId;
 
@@ -67,6 +79,52 @@ typedef struct {
 #define PHONE_ACT_CHEAT_UNLOCK_TOG  UINT32_C(1u << 14)
 #define PHONE_ACT_MAX_STATS         UINT32_C(1u << 15)
 #define PHONE_ACT_PHYSIQUE_CMD      UINT32_C(1u << 16)
+#define PHONE_ACT_STREAM_SWITCH     UINT32_C(1u << 17)
+#define PHONE_ACT_STREAM_RUN        UINT32_C(1u << 18)
+#define PHONE_ACT_POWER_CMD         UINT32_C(1u << 19)
+#define PHONE_ACT_NAMETAGS          UINT32_C(1u << 20)
+#define PHONE_ACT_OVERLAY           UINT32_C(1u << 21)
+
+typedef enum {
+    POWER_CMD_NONE = 0,
+    POWER_CMD_SUPER_JUMP,       // val = tier 0..3 (Off/6m/12m/20m)
+    POWER_CMD_NEVER_WANTED,     // val = 0/1
+    POWER_CMD_WANTED_STARS,     // val = 0..5
+    POWER_CMD_NO_RAGDOLL,       // val = 0/1
+    POWER_CMD_HEAL,
+    POWER_CMD_RANDOM_PAINT,
+    POWER_CMD_RAINBOW_CAR,      // val = 0/1
+    POWER_CMD_VEH_BOOST,
+    POWER_CMD_VEH_HOP,
+    POWER_CMD_DESPAWN_VEH,
+    POWER_CMD_WEATHER,          // val = 0..5
+    POWER_CMD_TIME,             // val = 0..3 (Dawn/Noon/Sunset/Midnight)
+    POWER_CMD_FREEZE_TIME,      // val = 0/1
+    POWER_CMD_TP_WAYPOINT,
+    POWER_CMD_SKYDIVE,
+    POWER_CMD_LAUNCH_TRAFFIC,
+    POWER_CMD_SPAWN_GUARD,
+    POWER_CMD_DESPAWN_GUARDS,
+    POWER_CMD_SAVE_GARAGE,
+    POWER_CMD_TOAST,
+    POWER_CMD_CREATOR,
+    POWER_CMD_STREAM
+} PowerCmdKind;
+
+typedef struct {
+    bool available;
+    int super_jump_tier;        // 0=Off, 1=6m, 2=12m, 3=20m
+    bool never_wanted;
+    bool no_ragdoll;
+    bool rainbow_car;
+    bool time_freeze;
+    bool free_cam;
+    uint16_t garage_ids[GARAGE_SLOTS];
+    uint8_t build_counts[PROP_SLOTS];
+    bool location_used[TELEPORT_SLOTS];
+    int weather_idx;            // 0..5
+    int time_idx;               // 0..3
+} PhonePowerState;
 
 typedef enum {
     PHYS_CMD_NONE = 0,
@@ -110,20 +168,25 @@ typedef struct {
     uint32_t prev_buttons;
     bool mask_circle_until_release;
     bool mask_cross_until_release;
-    uint64_t focus_leave_until_us;
+    uint64_t focus_until_us;
     uint32_t hold_btn;
     uint64_t hold_start_us;
     uint64_t hold_last_us;
 
     // Dirty tracking & periodic telemetry refresh
     uint32_t ui_revision;
+    int trick_index, slow_percent, animal_count;
+    int animal, wrap, stance, grade, boost_percent, garage_slot;
+    int prop, build_slot, place, location_slot, banner, cue;
     bool dirty;
+    uint64_t last_home_draw_us;
     uint64_t last_telemetry_draw_us;
 } PhoneApp;
 
 typedef struct {
     bool phone_open;
     bool on_home_screen;
+    bool pause_map;
     int stock_app_count;
     int native_selected_app;
     float hijack_box[4];
@@ -146,6 +209,11 @@ typedef struct {
 
     // Optional auto-detected external add-ons
     AddonState addons;
+    StreamEffects stream;
+    bool nametags_enabled;
+    bool overlay_enabled;
+    unsigned plane_wait;
+    PhonePowerState powers;
 } PhoneAppInput;
 
 typedef struct {
@@ -159,6 +227,9 @@ typedef struct {
 
     int want_direct_cf_preset;
     int want_direct_cf_strength;
+
+    StreamId stream_id;
+    bool allow_stream, nametags_enabled, overlay_enabled;
 
     // Flying Cars optional add-on commands (sent via loopback HTTP :9136)
     bool want_fly_enabled;
@@ -185,6 +256,12 @@ typedef struct {
     // Opt-in Settings toggles
     bool want_save_guard;
     bool want_cheat_unlock;
+
+    // Beta creator powers command
+    PowerCmdKind power_cmd;
+    CreatorAction creator_cmd;
+    StreamPower power_id;
+    int power_val;
 } PhoneAppOutput;
 
 void phone_app_init(PhoneApp *app);

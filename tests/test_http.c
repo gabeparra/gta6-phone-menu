@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "http_server.h"
 #include "vehicles.h"
+#include "stream_effects.h"
+#include "stream_trigger.h"
 #include <poll.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
@@ -50,10 +52,10 @@ static size_t fake_max(void *ctx, bool start, char *out, size_t cap)
     if (f->polls_needed < 0 || f->polls < f->polls_needed)
         return 0u;
     // Larger than the old 4 KiB buffer, like a full before/after response can be.
-    memset(out, ' ', cap);
-    snprintf(out, cap, "{\"ok\":true");
-    size_t n = strlen(out);
-    out[n] = ' ';
+    if (!out || cap <= 6000) return 0;
+    static const char prefix[] = "{\"ok\":true";
+    memset(out, ' ', 6000);
+    memcpy(out, prefix, sizeof(prefix) - 1);
     out[5999] = '}';
     out[6000] = '\0';
     return 6000u;
@@ -256,12 +258,209 @@ static void test_reply(const char *reply, size_t cap, bool expected)
     phone_http_close(&srv);
 }
 
+typedef struct { StreamEffects state; int planes; } StreamFixture;
+static bool plane_once(void *ctx)
+{
+    ++((StreamFixture *)ctx)->planes;
+    return true;
+}
+
+static size_t stream_route(void *ctx, const char *id, char *out, size_t cap)
+{
+    return stream_request(&((StreamFixture *)ctx)->state, id, 10000, plane_once, ctx, out, cap);
+}
+
+static void test_stream_routes(void)
+{
+    StreamFixture f = {0};
+    StreamEffects *s = &f.state;
+    char state[224];
+    EXPECT(stream_status_json(s, state, sizeof(state)) &&
+           strstr(state, "\"last_check\":\"plane_only\"") && strstr(state, "\"backend\":\"local\"") &&
+           strstr(state, "\"companion\":false") && strstr(state, "\"phase\":\"idle\""),
+           "startup has no phantom gameplay adapter");
+    EXPECT(!stream_status_json(s, state, 16), "never expose a truncated state");
+    EXPECT(!stream_available(s, FX_NONE) && !stream_available(s, FX_COUNT) &&
+           !stream_available(s, (StreamId)-1), "unknown action IDs");
+    for (int id = 1; id < FX_COUNT; ++id)
+        EXPECT(stream_available(s, (StreamId)id) == (id == FX_PLANE), "empty scene ID %d", id);
+    char resp[2048];
+    PhoneHttp srv = PHONE_HTTP_CLOSED;
+    srv.stream_cb = stream_route;
+    srv.ctx = &f;
+    EXPECT(phone_http_open(&srv, INADDR_LOOPBACK, 0), "open stream test port");
+    http_exchange(&srv, "GET /actions HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "409 Conflict"), "no access until explicitly enabled");
+    http_exchange(&srv, "POST /actions/plane HTTP/1.1\r\nContent-Type: application/json\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "409 Conflict") && !f.planes, "locked plane");
+    EXPECT(stream_set_remote(s, true, 0), "opt in");
+    const VehicleEntry *dodo = vehicle_by_id(FX_PLANE_ID);
+    EXPECT(dodo && dodo->is_aircraft && !strcmp(dodo->name, "Dodo"), "plane ID still maps to Dodo");
+    const char *headers[] = {"", "Content-Type: text/plain\r\n", "Content-Type: application/json\r\nOrigin: null\r\n",
+                             "Origin: http://example.test\r\nContent-Type: application/json\r\n",
+                             "Content-Type: application/jsonp\r\n", "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"};
+    for (size_t i = 0; i < sizeof(headers) / sizeof(*headers); i++) {
+        char req[192];
+        snprintf(req, sizeof(req), "POST /actions/plane HTTP/1.1\r\n%s\r\n", headers[i]);
+        http_exchange(&srv, req, resp, sizeof(resp));
+        EXPECT(strstr(resp, "403 Forbidden") && !f.planes, "reject web form %zu", i);
+    }
+    http_exchange(&srv, "GET /actions HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "\"plane\"") && !strstr(resp, "\"dog\""), "only native plane on standalone");
+    const char *timed[] = {"hurricane", "meteor-traffic", "vortex", "water", "dog", "clear"};
+    for (size_t i = 0; i < sizeof(timed)/sizeof(*timed); ++i) {
+        char req[196];
+        snprintf(req, sizeof(req), "POST /actions/%s HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", timed[i]);
+        http_exchange(&srv, req, resp, sizeof(resp));
+        EXPECT(strstr(resp, "409 Conflict") && !f.planes && !s->active, "missing action %s", timed[i]);
+    }
+    EXPECT(!stream_catalog(s, resp, 25), "truncation rejected");
+    const char *deny[] = {"GET /actions/plane", "POST /actions", "POST /actions/",
+                          "POST /actions/plane/1", "POST /actions/plane?x=1", "PUT /actions/plane",
+                          "POST /actions/water", "POST /actions/clear"};
+    for (size_t i=0; i<sizeof(deny)/sizeof(*deny); i++) {
+        char req[128];
+        snprintf(req, sizeof(req), "%s HTTP/1.0\r\nContent-Type: application/json\r\n\r\n", deny[i]);
+        http_exchange(&srv, req, resp, sizeof(resp));
+        EXPECT(!strstr(resp, "200 OK") && !f.planes, "deny %s", deny[i]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        http_exchange(&srv, "POST /actions/plane HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+        EXPECT(strstr(resp, i ? "409 Conflict" : "\"ok\":true") && f.planes == 1, "one plane per cooldown");
+    }
+    EXPECT(!stream_run(s, FX_PLANE, 39999, plane_once, &f), "manual request shares cooldown");
+    EXPECT(stream_run(s, FX_PLANE, 40000, plane_once, &f) && f.planes == 2, "cooldown expires");
+    EXPECT(stream_set_remote(s, false, 80000) && !s->remote, "disarm");
+    http_exchange(&srv, "GET /actions HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "409 Conflict") && f.planes == 2, "no discovery after disarm");
+    phone_http_close(&srv);
+}
+
+typedef struct {
+    int calls;
+    char last_body[512];
+    bool allow;
+} TriggerFixture;
+
+static size_t fake_trigger(void *ctx, const char *body, char *out, size_t cap)
+{
+    TriggerFixture *f = ctx;
+    ++f->calls;
+    snprintf(f->last_body, sizeof(f->last_body), "%s", body ? body : "");
+    if (!f->allow) return 0;
+    return (size_t)snprintf(out, cap, "{\"ok\":true,\"echo\":%zu}\n", strlen(f->last_body));
+}
+
+static size_t fake_trigger_cat(void *ctx, char *out, size_t cap)
+{
+    TriggerFixture *f = ctx;
+    if (!f->allow) return 0;
+    StreamEffects s = {.remote = true, .supported = FX_TIMED_MASK};
+    return stream_trigger_catalog_json(&s, true, out, cap);
+}
+
+static size_t large_catalog(void *ctx, char *out, size_t cap)
+{
+    (void)ctx;
+    if (cap < 16) return 0;
+    size_t len = 12;
+    memcpy(out, "{\"actions\":[", len);
+    for (unsigned i = 0; i < 128; ++i) {
+        int n = snprintf(out + len, cap - len,
+                         "%s{\"id\":\"sandbox_action_%03u\",\"label\":\"Extended vehicle customization\","
+                         "\"labelPt\":\"Personalizacao estendida de veiculos\",\"params\":[\"style\",\"slot\"]}",
+                         i ? "," : "", i);
+        if (n < 0 || (size_t)n >= cap - len) return 0;
+        len += (size_t)n;
+    }
+    if (cap - len < 4) return 0;
+    memcpy(out + len, "]}\n", 4);
+    return len + 3;
+}
+
+static void test_trigger_route(void)
+{
+    PhoneHttp http = PHONE_HTTP_CLOSED;
+    TriggerFixture f = {.allow = true};
+    http.ctx = &f;
+    http.trigger_cb = fake_trigger;
+    http.trigger_catalog_cb = fake_trigger_cat;
+    EXPECT(phone_http_open(&http, INADDR_LOOPBACK, 0), "open trigger server");
+    if (http.listener < 0) return;
+
+    char resp[HTTP_BUFFER_SIZE];
+    const char *payload = "{\"action\":\"random_color\",\"sender\":\"Mia\"}";
+    char req[512];
+    snprintf(req, sizeof(req),
+             "POST /trigger HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+             "Content-Length: %zu\r\n\r\n%s",
+             strlen(payload), payload);
+    EXPECT(http_exchange(&http, req, resp, sizeof(resp)) > 0, "trigger ok");
+    EXPECT(strstr(resp, "200 OK") && strstr(resp, "\"ok\":true"), "trigger 200: %s", resp);
+    EXPECT(f.calls == 1 && !strcmp(f.last_body, payload), "trigger body matched");
+
+    // Browser Origin header must be blocked (403 Forbidden)
+    snprintf(req, sizeof(req),
+             "POST /trigger HTTP/1.1\r\nOrigin: http://evil.local\r\nContent-Type: application/json\r\n"
+             "Content-Length: %zu\r\n\r\n%s",
+             strlen(payload), payload);
+    EXPECT(http_exchange(&http, req, resp, sizeof(resp)) > 0, "trigger origin blocked");
+    EXPECT(strstr(resp, "403 Forbidden") && f.calls == 1, "trigger 403: %s", resp);
+
+    // Oversized Content-Length must be rejected (413)
+    EXPECT(http_exchange(&http,
+                         "POST /trigger HTTP/1.1\r\nContent-Type: application/json\r\n"
+                         "Content-Length: 9999\r\n\r\n{}",
+                         resp, sizeof(resp)) > 0,
+           "trigger oversized");
+    EXPECT(strstr(resp, "413 Payload Too Large") && f.calls == 1, "trigger 413: %s", resp);
+
+    // Refusal from callback -> 409 Conflict
+    f.allow = false;
+    snprintf(req, sizeof(req),
+             "POST /trigger HTTP/1.1\r\nContent-Type: application/json\r\n"
+             "Content-Length: %zu\r\n\r\n%s",
+             strlen(payload), payload);
+    EXPECT(http_exchange(&http, req, resp, sizeof(resp)) > 0, "trigger refused");
+    EXPECT(strstr(resp, "409 Conflict") && f.calls == 2, "trigger 409: %s", resp);
+
+    // Extended catalog GET /trigger/actions -> 200 when allowed, 409 when refused
+    f.allow = true;
+    EXPECT(http_exchange(&http, "GET /trigger/actions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                         resp, sizeof(resp)) > 0, "trigger catalog ok");
+    EXPECT(strstr(resp, "200 OK") && strstr(resp, "\"super_jump\"") &&
+           strstr(resp, "\"random_outfit\"") && strstr(resp, "\"raining_animals\"") &&
+           strstr(resp, "\"params\":[\"count\"]") && strstr(resp, "\"spawn_garage_car\"") &&
+           strstr(resp, "\"sync_clock\"") && strstr(resp, "\"banner_alert\"") && strstr(resp, "\"play_cue\"") &&
+           strstr(resp, "\"params\":[\"cue\"]}]}\n"), "complete trigger catalog");
+    http.trigger_catalog_cb = large_catalog;
+    char expected[HTTP_BODY_MAX], header[64];
+    size_t len = large_catalog(NULL, expected, sizeof(expected));
+    snprintf(header, sizeof(header), "Content-Length: %zu\r\n", len);
+    EXPECT(len > 16384 && http_exchange(&http, "GET /trigger/actions HTTP/1.1\r\n\r\n",
+           resp, sizeof(resp)) > 0, "128-action catalog");
+    const char *body = strstr(resp, "\r\n\r\n");
+    EXPECT(strstr(resp, "200 OK") && strstr(resp, header) && body && !strcmp(body + 4, expected) &&
+           strstr(resp, "sandbox_action_127"), "complete body and final action");
+    printf("HTTP catalog capacity: 128 actions, %zu bytes (body limit %d)\n", len, HTTP_BODY_MAX);
+    http.trigger_catalog_cb = fake_trigger_cat;
+    f.allow = false;
+    EXPECT(http_exchange(&http, "GET /trigger/actions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                         resp, sizeof(resp)) > 0, "trigger catalog refused");
+    EXPECT(strstr(resp, "409 Conflict"), "trigger catalog 409: %s", resp);
+
+    phone_http_close(&http);
+}
+
 int main(void)
 {
+    test_stream_routes();
+    test_trigger_route();
     test_http_endpoints();
     test_commands();
     test_reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 4, true);
     test_reply("HTTP/1.0 200 OK\r\n\r\nabc", 4, true);
+    test_reply("HTTP/1.0 409 Conflict\r\nContent-Length: 3\r\n\r\nabc", 4, false);
     test_reply("HTTP/1.1 500 Error\r\n\r\n 200 OK ", 16, false);
     test_reply("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", 4, false);
     test_reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 3, false);

@@ -24,7 +24,9 @@ int32_t BootMmapHook(int32_t handle, void *data)
     uint64_t orig = b->orig_pad_read_state;
     int32_t ret = orig ? ((PadReadStateFn)orig)(handle, data) : -1;
 
-    if (__atomic_exchange_n(&b->state, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    // A second pad call must not turn a completed allocation back into pending.
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&b->state, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (b->fn_mmap && b->alloc_size) {
             void *p = ((MmapFn)b->fn_mmap)(0, (size_t)b->alloc_size, 3, 0x1002, -1, 0);
             if (p && p != (void *)(intptr_t)-1)

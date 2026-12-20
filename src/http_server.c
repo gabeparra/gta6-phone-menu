@@ -134,7 +134,61 @@ static bool valid_command(const char *cmd, long value)
            (value == 0 || value == 1);
 }
 
-static void handle_request(PhoneHttp *http, char *line)
+// Stream actions come from a desktop client. Don't accept a web page's form submission.
+// This is not authentication. The listener belongs on a trusted local network only.
+static bool desktop_json(const char *headers)
+{
+    bool json = false;
+    const char *p = headers;
+    while (*p && *p != '\r' && *p != '\n') {
+        const char *end = strchr(p, '\n');
+        if (!end || !strncasecmp(p, "Origin:", 7) || !strncasecmp(p, "Transfer-Encoding:", 18))
+            return false;
+        if (!strncasecmp(p, "Content-Type:", 13)) {
+            p += 13;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (json || strncasecmp(p, "application/json", 16)) return false;
+            p += 16;
+            if (*p != '\r' && *p != '\n' && *p != ';') return false;
+            json = true;
+        }
+        p = end + 1;
+    }
+    return json;
+}
+
+static int parse_content_length(const char *headers, const char *hdr_end, size_t *out_len)
+{
+    bool found = false;
+    size_t len = 0;
+    const char *p = headers;
+    while (p < hdr_end) {
+        const char *eol = memchr(p, '\n', (size_t)(hdr_end - p));
+        const char *line_end = eol ? eol : hdr_end;
+        if ((size_t)(line_end - p) >= 15u && !strncasecmp(p, "Content-Length:", 15)) {
+            if (found) return -1;
+            const char *v = p + 15;
+            while (v < line_end && (*v == ' ' || *v == '\t')) ++v;
+            if (v >= line_end || *v < '0' || *v > '9') return -1;
+            size_t acc = 0;
+            while (v < line_end && *v >= '0' && *v <= '9') {
+                acc = acc * 10u + (size_t)(*v - '0');
+                if (acc > 4096u) return -2;
+                ++v;
+            }
+            while (v < line_end && (*v == ' ' || *v == '\t' || *v == '\r')) ++v;
+            if (v != line_end) return -1;
+            len = acc;
+            found = true;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    *out_len = len;
+    return 0;
+}
+
+static void handle_request(PhoneHttp *http, char *line, const char *headers, const char *req_body)
 {
     char *method = NULL, *path = NULL;
     const char *err = parse_req_line(line, &method, &path);
@@ -142,6 +196,50 @@ static void handle_request(PhoneHttp *http, char *line)
     if (err) {
         size_t n = (size_t)snprintf(body, sizeof(body), "{\"error\":\"%s\"}\n", err);
         send_body(http, err, "application/json", body, n);
+        return;
+    }
+
+    if (!strcmp(method, "GET") && !strcmp(path, "/trigger/actions") && http->trigger_catalog_cb) {
+        size_t n = http->trigger_catalog_cb(http->ctx, body, sizeof(body));
+        if (n && n < sizeof(body)) {
+            send_body(http, "200 OK", "application/json", body, n);
+        } else {
+            const char *msg = "{\"error\":\"stream control off or unavailable\"}\n";
+            send_body(http, "409 Conflict", "application/json", msg, strlen(msg));
+        }
+        return;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/trigger") && http->trigger_cb) {
+        if (!desktop_json(headers)) {
+            const char *msg = "{\"error\":\"use the desktop client\"}\n";
+            send_body(http, "403 Forbidden", "application/json", msg, strlen(msg));
+            return;
+        }
+        size_t n = http->trigger_cb(http->ctx, req_body ? req_body : "", body, sizeof(body));
+        if (n) {
+            send_body(http, "200 OK", "application/json", body, n);
+        } else {
+            const char *msg = "{\"error\":\"trigger refused, stream control off or unavailable\"}\n";
+            send_body(http, "409 Conflict", "application/json", msg, strlen(msg));
+        }
+        return;
+    }
+
+    bool catalog = !strcmp(method, "GET") && !strcmp(path, "/actions");
+    bool run = !strcmp(method, "POST") && !strncmp(path, "/actions/", 9) && path[9];
+    if ((catalog || run) && http->stream_cb) {
+        if (run && !desktop_json(headers)) {
+            const char *msg = "{\"error\":\"use the desktop client\"}\n";
+            send_body(http, "403 Forbidden", "application/json", msg, strlen(msg));
+            return;
+        }
+        size_t n = http->stream_cb(http->ctx, catalog ? "" : path + 9, body, sizeof(body));
+        if (n) {
+            send_body(http, "200 OK", "application/json", body, n);
+        } else {
+            const char *msg = "{\"error\":\"stream control off, busy or unavailable\"}\n";
+            send_body(http, "409 Conflict", "application/json", msg, strlen(msg));
+        }
         return;
     }
 
@@ -182,6 +280,18 @@ static void handle_request(PhoneHttp *http, char *line)
         poll_max_stats(http, true);
         return;
     }
+#ifdef PHONE_DEBUG_HTTP
+    if (!strcmp(method, "GET") && !strncmp(path, "/debug", 6) && (!path[6] || path[6] == '/') && http->debug_cb) {
+        size_t n = http->debug_cb(http->ctx, path[6] ? path + 7 : "", body, sizeof(body));
+        if (n && n < sizeof(body)) {
+            send_body(http, "200 OK", "application/json", body, n);
+        } else {
+            const char *msg = "{\"error\":\"debug data unavailable\"}\n";
+            send_body(http, "409 Conflict", "application/json", msg, strlen(msg));
+        }
+        return;
+    }
+#endif
     if (!strcmp(method, "PUT") && !strcmp(path, "/shutdown")) {
         http->shutdown_requested = true;
         size_t n = (size_t)snprintf(body, sizeof(body), "{\"shutdown\":true}\n");
@@ -255,20 +365,40 @@ void phone_http_tick(PhoneHttp *http)
         poll_max_stats(http, false);
     } else if (http->response_size == 0) {
         ssize_t n = recv(http->client, http->buffer + http->received,
-                         sizeof(http->buffer) - 1 - http->received, 0);
+                         HTTP_REQUEST_MAX - 1 - http->received, 0);
         if (n > 0) {
             http->received += (size_t)n;
             http->buffer[http->received] = '\0';
-            // Wait for the entire header before dispatching a state change.
+            // Wait for the entire header and optional Content-Length body before dispatching.
             char *eol = strchr(http->buffer, '\n');
+            char *sep = strstr(http->buffer, "\r\n\r\n");
+            size_t sep_len = 4u;
+            if (!sep) {
+                sep = strstr(http->buffer, "\n\n");
+                sep_len = 2u;
+            }
             if (memchr(http->buffer, '\0', http->received)) {
                 const char *msg = "{\"error\":\"invalid request\"}\n";
                 send_body(http, "400 Bad Request", "application/json", msg, strlen(msg));
-            } else if (eol && (strstr(http->buffer, "\r\n\r\n") || strstr(http->buffer, "\n\n"))) {
-                if (eol != http->buffer && eol[-1] == '\r') --eol;
-                *eol = '\0';
-                handle_request(http, http->buffer);
-            } else if (http->received >= sizeof(http->buffer) - 1) {
+            } else if (eol && sep) {
+                const char *headers = eol + 1;
+                size_t body_off = (size_t)(sep - http->buffer) + sep_len;
+                size_t content_len = 0u;
+                int cl_rc = headers < sep ? parse_content_length(headers, sep, &content_len) : 0;
+                if (cl_rc == -2 || body_off + content_len >= HTTP_REQUEST_MAX) {
+                    const char *msg = "{\"error\":\"payload too large\"}\n";
+                    send_body(http, "413 Payload Too Large", "application/json", msg, strlen(msg));
+                } else if (cl_rc < 0) {
+                    const char *msg = "{\"error\":\"invalid content-length\"}\n";
+                    send_body(http, "400 Bad Request", "application/json", msg, strlen(msg));
+                } else if (http->received >= body_off + content_len) {
+                    char *req_body = http->buffer + body_off;
+                    req_body[content_len] = '\0';
+                    if (eol != http->buffer && eol[-1] == '\r') --eol;
+                    *eol = '\0';
+                    handle_request(http, http->buffer, headers, req_body);
+                }
+            } else if (http->received >= HTTP_REQUEST_MAX - 1) {
                 const char *msg = "{\"error\":\"too long\"}\n";
                 send_body(http, "400 Bad Request", "application/json", msg, strlen(msg));
             }
@@ -315,7 +445,8 @@ static bool wait_fd(int fd, short events, int64_t deadline)
 // without a length, require EOF. Never treat a timeout or a full buffer as EOF.
 static bool copy_response(char *resp, size_t got, bool eof, char *out, size_t cap)
 {
-    if ((strncmp(resp, "HTTP/1.0 200 ", 13) && strncmp(resp, "HTTP/1.1 200 ", 13)) ||
+    if ((strncmp(resp, "HTTP/1.0 200 ", 13) && strncmp(resp, "HTTP/1.1 200 ", 13) &&
+         strncmp(resp, "HTTP/1.0 409 ", 13) && strncmp(resp, "HTTP/1.1 409 ", 13)) ||
         memchr(resp, '\0', got))
         return false;
     const char *end = strstr(resp, "\r\n\r\n");
@@ -346,21 +477,21 @@ static bool copy_response(char *resp, size_t got, bool eof, char *out, size_t ca
     return true;
 }
 
-bool phone_http_loopback_req(uint16_t port, const char *method, const char *path,
-                             int timeout_ms, char *body_out, size_t body_cap)
+PhoneReply phone_http_loopback_result(uint16_t port, const char *method, const char *path,
+                                      int timeout_ms, char *body_out, size_t body_cap)
 {
     if (body_out && body_cap > 0)
         body_out[0] = '\0';
     if (!method || !path || timeout_ms <= 0)
-        return false;
+        return PHONE_REPLY_IO;
 
     int64_t deadline = monotonic_ms() + timeout_ms;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
-        return false;
+        return PHONE_REPLY_IO;
     if (!set_nonblocking(fd)) {
         close(fd);
-        return false;
+        return PHONE_REPLY_IO;
     }
 
     struct sockaddr_in sa;
@@ -375,19 +506,19 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
     int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
     if (rc < 0 && errno != EINPROGRESS) {
         close(fd);
-        return false;
+        return PHONE_REPLY_UNREACHABLE;
     }
 
     if (rc < 0) {
         if (!wait_fd(fd, POLLOUT, deadline)) {
             close(fd);
-            return false;
+            return monotonic_ms() >= deadline ? PHONE_REPLY_TIMEOUT : PHONE_REPLY_UNREACHABLE;
         }
         int soerr = 0;
         socklen_t slen = sizeof(soerr);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
             close(fd);
-            return false;
+            return PHONE_REPLY_UNREACHABLE;
         }
     }
 
@@ -396,26 +527,27 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
                         method, path);
     if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
         close(fd);
-        return false;
+        return PHONE_REPLY_IO;
     }
 
     size_t off = 0;
     while (off < (size_t)rlen) {
         if (!wait_fd(fd, POLLOUT, deadline)) {
             close(fd);
-            return false;
+            return monotonic_ms() >= deadline ? PHONE_REPLY_TIMEOUT : PHONE_REPLY_IO;
         }
-        ssize_t w = send(fd, req + off, (size_t)rlen - off, 0);
+        ssize_t w = send(fd, req + off, (size_t)rlen - off, MSG_NOSIGNAL);
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
         if (w <= 0) {
             close(fd);
-            return false;
+            return PHONE_REPLY_IO;
         }
         off += (size_t)w;
     }
 
-    char resp[HTTP_BUFFER_SIZE];
+    char resp[HTTP_REQUEST_MAX];
     size_t got = 0;
-    bool ok = false;
+    PhoneReply result = PHONE_REPLY_IO;
     while (got + 1 < sizeof(resp) && wait_fd(fd, POLLIN, deadline)) {
         ssize_t r = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
@@ -424,11 +556,23 @@ bool phone_http_loopback_req(uint16_t port, const char *method, const char *path
         got += (size_t)r;
         resp[got] = '\0';
         if (copy_response(resp, got, r == 0, body_out, body_cap)) {
-            ok = true;
+            result = resp[9] == '2' ? PHONE_REPLY_OK : PHONE_REPLY_DECLINED;
             break;
         }
-        if (r == 0) break;
+        if (r == 0 || got + 1 == sizeof(resp)) {
+            result = PHONE_REPLY_INVALID;
+            break;
+        }
     }
     close(fd);
-    return ok;
+    if (result == PHONE_REPLY_IO && monotonic_ms() >= deadline) return PHONE_REPLY_TIMEOUT;
+    return result;
+}
+
+bool phone_http_loopback_req(uint16_t port, const char *method, const char *path,
+                             int timeout_ms, char *body_out, size_t body_cap)
+{
+    PhoneReply result = phone_http_loopback_result(port, method, path, timeout_ms, body_out, body_cap);
+    if (result != PHONE_REPLY_OK && body_out && body_cap) body_out[0] = '\0';
+    return result == PHONE_REPLY_OK;
 }

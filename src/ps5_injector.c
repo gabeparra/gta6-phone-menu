@@ -164,10 +164,121 @@ bool ps5_update_unlock_states(const PlayerStatsMem *mem, CheatUnlockCache *cache
     return true;
 }
 
+bool ps5_cave_layout_valid(uint64_t cave, size_t size, uint64_t shared, bool is_private)
+{
+    if (!cave || !shared || !size || size > CAVE_MAX_SIZE ||
+        cave > UINT64_MAX - size || shared > UINT64_MAX - sizeof(PhoneShared))
+        return false;
+    if (is_private)
+        return cave % CAVE_PAGE_SIZE == 0u && cave <= UINT64_MAX - CAVE_PRIVATE_SIZE &&
+               shared == cave + CAVE_SHARED_OFFSET;
+    return cave + size <= shared || shared + sizeof(PhoneShared) <= cave;
+}
+
+bool ps5_script_needs_trampoline(uint64_t site, uint64_t target)
+{
+    return (target >= site ? target - site : site - target) >= UINT64_C(0x7FFF0000);
+}
+
+static void stock_script_call(uint8_t call[5])
+{
+    const int32_t delta = -(int32_t)(GTA6_RVA_SCRIPT_TICK_CALL_SITE + 5u - GTA6_RVA_PHYSICS_LOCK);
+    call[0] = 0xE8u;
+    memcpy(call + 1, &delta, sizeof(delta));
+}
+
+bool ps5_build_script_trampoline(uint64_t eboot_base,
+                                 uint64_t site_va,
+                                 uint64_t tramp_va,
+                                 uint64_t target_fn,
+                                 const uint8_t orig_site[5],
+                                 uint8_t out_site_call[5],
+                                 uint8_t out_tramp[CAVE_TRAMP_SIZE])
+{
+    uint8_t stock[5];
+    stock_script_call(stock);
+    if (!eboot_base || eboot_base > UINT64_MAX - GTA6_IMAGE_SIZE ||
+        site_va != eboot_base + GTA6_RVA_SCRIPT_TICK_CALL_SITE || !target_fn ||
+        !orig_site || !out_site_call || !out_tramp || memcmp(orig_site, stock, sizeof(stock)))
+        return false;
+
+    bool far = ps5_script_needs_trampoline(site_va, target_fn);
+    if (far && (tramp_va < eboot_base + GTA6_CAVE_SCAN_START ||
+                tramp_va > eboot_base + GTA6_CAVE_SCAN_END - CAVE_TRAMP_SIZE ||
+                ps5_script_needs_trampoline(site_va, tramp_va)))
+        return false;
+    uint64_t dest = far ? tramp_va : target_fn;
+    uint32_t rel32 = (uint32_t)(dest - (site_va + 5u));
+    out_site_call[0] = 0xE8u;
+    memcpy(out_site_call + 1, &rel32, sizeof(rel32));
+    memset(out_tramp, 0, CAVE_TRAMP_SIZE);
+    if (far) {
+        // movabs rax, ScriptTickHook; jmp rax. No stack or data access.
+        out_tramp[0] = 0x48u;
+        out_tramp[1] = 0xB8u;
+        memcpy(out_tramp + 2, &target_fn, sizeof(target_fn));
+        out_tramp[10] = 0xFFu;
+        out_tramp[11] = 0xE0u;
+        memset(out_tramp + 12, 0xCC, CAVE_TRAMP_SIZE - 12);
+    }
+    return true;
+}
+
+// The stream numbers in parentheses are shared with loading-screen movies.
+bool ps5_hud_candidate(const char *name)
+{
+    return name && !strstr(name, ",1379793,") &&
+           (strstr(name, ",824569,") || strstr(name, "hud_modular"));
+}
+
+bool ps5_prepare_ui_block(CaveUiBlock *ui, const HudCandidates *live)
+{
+    uint64_t object = ui->hud_target_obj, movie = ui->hud_movie;
+    bool keep = ui->hud_root_ok == 1 && object && movie && hud_has_movie(live, object, movie);
+    if (keep) {
+        uint32_t gen = ui->hud_gen, frame = ui->hud_last_frame;
+        size_t tail = offsetof(CaveUiBlock, tag_prefix);
+        size_t banner = offsetof(CaveUiBlock, hud_banner_val);
+        size_t after = banner + sizeof(CaveUiVal);
+        memset(ui, 0, offsetof(CaveUiBlock, _retired_before_hud));
+        memset((uint8_t *)ui + tail, 0, banner - tail);
+        memset((uint8_t *)ui + after, 0, sizeof(*ui) - after);
+        ui->hud_target_obj = object;
+        ui->hud_movie = movie;
+        ui->hud_root_ok = 1;
+        ui->hud_gen = gen;
+        ui->hud_last_frame = frame;
+    } else {
+        memset(ui, 0, sizeof(*ui));
+    }
+    static const char *const kUiStrs[UI_STR_COUNT] = {
+        "x", "y", "width", "height", "alpha", "backgroundColor", "scaleX",
+        "root", "flash.text.TextField", "addChild", "removeChild",
+        "visible", "background", "embedFonts", "htmlText",
+        "multiline", "selectable", "mouseEnabled", "tabEnabled",
+        "flash.display.Shape", "graphics", "clear", "beginFill", "drawEllipse", "endFill",
+        "moveTo", "lineTo", "drawRoundRect"
+    };
+    for (int i = 0; i < UI_STR_COUNT; ++i)
+        strncpy(ui->str[i], kUiStrs[i], sizeof(ui->str[i]) - 1);
+    strcpy(ui->tag_prefix, TAG_HTML_PREFIX);
+    strcpy(ui->tag_suffix, TAG_HTML_SUFFIX);
+    ui->child0_children = -1;
+
+    return keep;
+}
+
 #ifdef __PROSPERO__
 
 #include "boot_cave_blob.h"
 #include "game_cave_blob.h"
+
+_Static_assert(GAME_CAVE_BLOB_SIZE < 0xf000, "game cave must leave 4 KiB headroom");
+_Static_assert(GAME_CAVE_SCRIPT_HOOK_OFF < GAME_CAVE_BLOB_SIZE &&
+               GAME_CAVE_UI_HOOK_OFF < GAME_CAVE_BLOB_SIZE &&
+               GAME_CAVE_SHARED_IMM_OFF + 8 <= GAME_CAVE_BLOB_SIZE &&
+               GAME_CAVE_HDR_SHARED_OFF + 8 <= GAME_CAVE_BLOB_SIZE, "invalid hook offsets");
+
 #include <errno.h>
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
@@ -498,69 +609,220 @@ static uint64_t resolve_target_sym(pid_t pid, const char *sym)
     return 0;
 }
 
-// Walks the GOT_scePadReadState hook chain and unlinks ONLY nodes with magic == target_magic.
-// Leaves any other chained mod (e.g. "FLY6" Flying Cars) completely untouched!
-static bool unlink_got_chain_node(const Ps5GameSession *s, uint32_t target_magic,
-                                  uint64_t *out_prev_cave, uint32_t *out_prev_cave_size,
-                                  uint64_t *out_prev_shared, uint64_t *out_prev_ui,
-                                  bool *out_prev_mmap, uint64_t *out_orig_acq)
+static uint64_t current_ui(const Ps5GameSession *s)
 {
-    uint64_t slot_va = s->eboot_base + GTA6_GOT_SCE_PAD_READ_STATE;
-    for (int depth = 0; depth < 6; ++depth) {
-        uint64_t fn = 0;
-        if (!raw_read(s, slot_va, &fn, sizeof(fn)) || fn < UINT64_C(0x100010))
-            return false;
+    uint64_t live = 0;
+    if (!raw_read(s, s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_SLOT, &live, sizeof(live)))
+        return 0;
+    return live;
+}
 
-        CaveBlobHeader bh;
-        memset(&bh, 0, sizeof(bh));
-        if (!raw_read(s, fn - GAME_CAVE_PAD_HOOK_OFF, &bh, sizeof(bh)))
-            return false;
-        if (bh.hdr_ver != CAVE_HDR_VERSION ||
-            (bh.magic != PHONE_SHARED_MAGIC && bh.magic != FLIGHT_SHARED_MAGIC) ||
-            bh.shared_addr < UINT64_C(0x100000))
-            return false;
+PhoneUiOwner ps5_injector_ui_owner(const Ps5GameSession *s)
+{
+    return phone_ui_owner(current_ui(s), s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_ORIG,
+                          s->cave_addr ? s->cave_addr + GAME_CAVE_UI_HOOK_OFF : 0);
+}
 
-        CaveCommonHdr ch;
-        memset(&ch, 0, sizeof(ch));
-        if (!raw_read(s, bh.shared_addr, &ch, sizeof(ch)))
-            return false;
-        if (ch.magic != bh.magic || ch.eboot_base != s->eboot_base ||
-            ch.orig_pad_read_state < UINT64_C(0x100000) || ch.orig_pad_read_state == fn)
-            return false;
+static bool ui_available(Ps5GameSession *s)
+{
+    s->ui_owner = ps5_injector_ui_owner(s);
+    if (s->ui_owner == PHONE_UI_STOCK)
+        return true;
+    snprintf(s->last_error, sizeof(s->last_error), "%s",
+             s->ui_owner == PHONE_UI_OTHER ? "Another menu owns the game UI." : "Game UI unavailable.");
+    return false;
+}
 
-        if (ch.magic == target_magic) {
-            ilog("Unlinking existing PHON node @ depth=%d cave=0x%llx shared=0x%llx",
-                 depth, (unsigned long long)ch.cave_addr, (unsigned long long)bh.shared_addr);
-            uint32_t zero = 0u;
-            raw_write(s, bh.shared_addr + offsetof(CaveCommonHdr, ready), &zero, sizeof(zero));
-            raw_write(s, slot_va, &ch.orig_pad_read_state, sizeof(uint64_t));
-            if (ch.orig_on_acquire != 0u) {
-                raw_write(s, s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_SLOT,
-                          &ch.orig_on_acquire, sizeof(uint64_t));
-                if (out_orig_acq) *out_orig_acq = ch.orig_on_acquire;
-            }
-            usleep(60000);
+static bool zero_region(const Ps5GameSession *s, uint64_t addr, size_t size)
+{
+    uint8_t *zero = calloc(1, CAVE_PAGE_SIZE);
+    if (!zero) return false;
+    bool ok = true;
+    while (size && ok) {
+        size_t chunk = size < CAVE_PAGE_SIZE ? size : CAVE_PAGE_SIZE;
+        ok = raw_write(s, addr, zero, chunk);
+        addr += chunk;
+        size -= chunk;
+    }
+    free(zero);
+    return ok;
+}
 
-            PhoneShared prev_sh;
-            memset(&prev_sh, 0, sizeof(prev_sh));
-            raw_read(s, bh.shared_addr, &prev_sh, sizeof(prev_sh));
-            if (out_prev_cave)      *out_prev_cave = ch.cave_addr;
-            if (out_prev_cave_size) *out_prev_cave_size = ch.cave_size;
-            if (out_prev_shared)    *out_prev_shared = bh.shared_addr;
-            if (out_prev_ui)        *out_prev_ui = prev_sh.ui_block_addr;
-            if (out_prev_mmap)      *out_prev_mmap = (prev_sh.is_mmap_cave != 0u);
+static bool inside_cave(const PhoneShared *sh, uint64_t addr)
+{
+    return addr >= sh->cave_addr && addr - sh->cave_addr < sh->cave_size;
+}
+
+// Recognize direct calls, v2 far jumps and the v1 call/lock stubs by their
+// destinations. Never wipe the destination while the site might still call it.
+static bool release_script(const Ps5GameSession *s, const PhoneShared *sh)
+{
+    uint64_t site = s->eboot_base + GTA6_RVA_SCRIPT_TICK_CALL_SITE;
+    uint8_t live[5], stock[5], check[5];
+    stock_script_call(stock);
+    if (!raw_read(s, site, live, sizeof(live))) return false;
+    if (!memcmp(live, stock, sizeof(live)) || live[0] != 0xE8u) return true;
+    int32_t rel;
+    memcpy(&rel, live + 1, sizeof(rel));
+    uint64_t dst = site + 5u + (uint64_t)(int64_t)rel;
+    size_t stub_size = 0;
+    uint8_t stub[24], verify[24];
+    if (!inside_cave(sh, dst)) {
+        stub_size = sh->version == 1u ? 24u : CAVE_TRAMP_SIZE;
+        if (dst < s->eboot_base + GTA6_CAVE_SCAN_START ||
+            dst > s->eboot_base + GTA6_CAVE_SCAN_END - stub_size)
             return true;
+        if (!raw_read(s, dst, stub, stub_size)) return false;
+        uint64_t target;
+        if (sh->version == 1u) {
+            if (stub[0] != 0x57 || stub[1] != 0x48 || stub[2] != 0xB8 ||
+                stub[11] != 0xFF || stub[12] != 0xD0 || stub[13] != 0x5F || stub[14] != 0xE9)
+                return true;
+            memcpy(&target, stub + 3, sizeof(target));
+            memcpy(&rel, stub + 15, sizeof(rel));
+            if (dst + 19u + (uint64_t)(int64_t)rel != s->eboot_base + GTA6_RVA_PHYSICS_LOCK)
+                return false;
+        } else {
+            uint8_t expected[5];
+            memcpy(&target, stub + 2, sizeof(target));
+            if (!ps5_build_script_trampoline(s->eboot_base, site, dst, target, stock, expected, verify) ||
+                memcmp(live, expected, sizeof(live)) || memcmp(stub, verify, stub_size))
+                return !inside_cave(sh, target);
         }
+        if (!inside_cave(sh, target)) return true;
+    }
+    if (!raw_read(s, site, check, sizeof(check)) || memcmp(live, check, sizeof(check)) ||
+        !raw_write(s, site, stock, sizeof(stock)) || !raw_read(s, site, check, sizeof(check)) ||
+        memcmp(stock, check, sizeof(check)))
+        return false;
+    usleep(60000);
+    return !stub_size || (raw_read(s, dst, verify, stub_size) && !memcmp(stub, verify, stub_size) &&
+                          zero_region(s, dst, stub_size));
+}
 
-        // Different chained mod (e.g. "FLY6"): walk past it without touching it!
-        slot_va = bh.shared_addr + offsetof(CaveCommonHdr, orig_pad_read_state);
+// A daemon can disappear while an effect is live. Give the script thread
+// the same Stop request as the phone before retiring its restore code.
+static bool drain_stream(const Ps5GameSession *s, const PhoneShared *sh)
+{
+    uint64_t addr = sh->stream_block_addr;
+    if (sh->version != PHONE_CAVE_VERSION || !sh->script_hook_active || !addr) return true;
+    if (addr < UINT64_C(0x100000) || addr > UINT64_MAX - sizeof(StreamIpcBlock) ||
+        (sh->is_mmap_cave && addr != sh->cave_addr + CAVE_STREAM_OFFSET)) return false;
+    StreamIpcBlock b;
+    if (!raw_read(s, addr, &b, sizeof(b))) return false;
+    if (!b.ready) return true;
+    if (b.magic != STREAM_IPC_MAGIC || b.version != STREAM_IPC_VERSION || b.dog_swapped)
+        return false;
+    bool active = b.sjump_nofall_on || b.no_ragdoll_on || b.weather_pinned ||
+                  b.sjump_deadline_us || b.never_wanted_deadline_us || b.no_ragdoll_deadline_us ||
+                  b.rainbow_deadline_us || b.banner.deadline_us || b.banner_req.seq != b.banner_req.ack ||
+                  b.guard_count || b.dog_state || b.cmd_ack != b.cmd_seq || b.clear_ack != b.clear_seq ||
+                  b.garage.seq != b.garage.ack || b.props.count || b.props.seq != b.props.ack ||
+                  b.props.clear_seq != b.props.clear_ack || b.visit.seq != b.visit.ack ||
+                  b.alert.seq != b.alert.ack || b.drop_until || b.wp_active || b.guard_pending ||
+                  b.vehicle_tag.seq != b.vehicle_tag.ack || b.toast_seq != b.toast_ack;
+    for (unsigned i = 0; i < STREAM_IPC_MAX_TAGS; ++i)
+        active |= b.tags[i].entity_type != 0;
+    for (unsigned i = 0; i < SP_COUNT; ++i)
+        active |= b.powers[i].deadline_us != 0 || b.requests[i].seq != b.powers[i].ack;
+    if (!active) return true;
+    uint32_t stop = b.clear_seq + 1u;
+    if (!raw_write(s, addr + offsetof(StreamIpcBlock, clear_seq), &stop, sizeof(stop))) return false;
+    for (unsigned i = 0; i < 100; ++i) {
+        uint32_t ack;
+        usleep(10000);
+        if (raw_read(s, addr + offsetof(StreamIpcBlock, clear_ack), &ack, sizeof(ack)) && ack == stop)
+            return true;
     }
     return false;
 }
 
+// Walk past FLY6 and unlink only our PHON node. An identified node that
+// cannot be released is an error, not permission to install another copy.
+typedef enum { NODE_ABSENT, NODE_RELEASED, NODE_BUSY } UnlinkResult;
+
+static UnlinkResult unlink_got_chain_node(const Ps5GameSession *s, PhoneShared *previous)
+{
+    uint64_t slot = s->eboot_base + GTA6_GOT_SCE_PAD_READ_STATE;
+    for (int depth = 0; depth < 6; ++depth) {
+        uint64_t fn;
+        CaveBlobHeader bh;
+        CaveCommonHdr ch;
+        if (!raw_read(s, slot, &fn, sizeof(fn)) || fn < UINT64_C(0x100010) ||
+            !raw_read(s, fn - GAME_CAVE_PAD_HOOK_OFF, &bh, sizeof(bh)) ||
+            bh.hdr_ver != CAVE_HDR_VERSION ||
+            (bh.magic != PHONE_SHARED_MAGIC && bh.magic != FLIGHT_SHARED_MAGIC))
+            return NODE_ABSENT;
+        if (bh.shared_addr < UINT64_C(0x100000) || !raw_read(s, bh.shared_addr, &ch, sizeof(ch)) ||
+            ch.magic != bh.magic || ch.eboot_base != s->eboot_base ||
+            ch.orig_pad_read_state < UINT64_C(0x100000) || ch.orig_pad_read_state == fn)
+            return NODE_BUSY;
+        if (ch.magic != PHONE_SHARED_MAGIC) {
+            slot = bh.shared_addr + offsetof(CaveCommonHdr, orig_pad_read_state);
+            continue;
+        }
+
+        PhoneShared sh;
+        if (ch.cave_addr != fn - GAME_CAVE_PAD_HOOK_OFF || (s->attached && s->cave_addr != ch.cave_addr) ||
+            !raw_read(s, bh.shared_addr, &sh, sizeof(sh)) ||
+            sh.cave_addr != ch.cave_addr || sh.cave_size != ch.cave_size ||
+            sh.shared_size != sizeof(sh) || (sh.version != 1u && sh.version != PHONE_CAVE_VERSION) ||
+            !sh.cave_size || sh.cave_size > CAVE_MAX_SIZE)
+            return NODE_BUSY;
+        if (sh.is_mmap_cave && sh.version == 1u) {
+            // The old image can overlap its own metadata. Never reuse or
+            // extend that mapping. Only retire it if the header is intact.
+            if (bh.shared_addr != ch.cave_addr + 0x3000u || ch.cave_size > CAVE_PAGE_SIZE)
+                return NODE_BUSY;
+        } else if (!ps5_cave_layout_valid(ch.cave_addr, ch.cave_size, bh.shared_addr, sh.is_mmap_cave))
+            return NODE_BUSY;
+        if (!sh.is_mmap_cave && (ch.cave_addr < s->eboot_base + GTA6_CAVE_SCAN_START ||
+            ch.cave_addr + ch.cave_size > s->eboot_base + GTA6_CAVE_SCAN_END))
+            return NODE_BUSY;
+
+        if (!drain_stream(s, &sh)) return NODE_BUSY;
+        uint32_t zero = 0;
+        uint64_t live_ui = current_ui(s);
+        if (live_ui != s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_ORIG &&
+            (!inside_cave(&sh, live_ui) || ch.orig_on_acquire != s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_ORIG ||
+             current_ui(s) != live_ui ||
+             !raw_write(s, s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_SLOT, &ch.orig_on_acquire, sizeof(uint64_t))))
+            return NODE_BUSY;
+        if (!raw_write(s, bh.shared_addr + offsetof(PhoneShared, script_hook_active), &zero, sizeof(zero)) ||
+            !release_script(s, &sh) ||
+            !raw_write(s, bh.shared_addr + offsetof(PhoneShared, ready), &zero, sizeof(zero)))
+            return NODE_BUSY;
+        uint64_t live_fn;
+        if (!raw_read(s, slot, &live_fn, sizeof(live_fn)) || live_fn != fn ||
+            !raw_write(s, slot, &ch.orig_pad_read_state, sizeof(uint64_t)))
+            return NODE_BUSY;
+        usleep(60000);
+        uint32_t busy;
+        if (!raw_read(s, bh.shared_addr + offsetof(PhoneShared, script_busy), &busy, sizeof(busy)) || busy ||
+            !raw_read(s, bh.shared_addr + offsetof(PhoneShared, in_tick), &busy, sizeof(busy)) || busy)
+            return NODE_BUSY;
+
+        if (previous) *previous = sh;
+        if (sh.is_mmap_cave) {
+            if (sh.version == 1u)
+                return zero_region(s, sh.cave_addr, 0xC000u) ? NODE_RELEASED : NODE_BUSY;
+            // Acquires must wait for the new daemon's live movie scan. The
+            // movie can still unlink values in this page after we detach.
+            return raw_write(s, sh.cave_addr + CAVE_UI_OFFSET + offsetof(CaveUiBlock, ready),
+                             &zero, sizeof(zero)) &&
+                   zero_region(s, sh.cave_addr, CAVE_UI_OFFSET) &&
+                   zero_region(s, sh.cave_addr + CAVE_STREAM_OFFSET, CAVE_STREAM_SIZE)
+                       ? NODE_RELEASED : NODE_BUSY;
+        }
+        return zero_region(s, ch.cave_addr, ch.cave_size) && zero_region(s, bh.shared_addr, sizeof(sh))
+                   ? NODE_RELEASED : NODE_BUSY;
+    }
+    return NODE_BUSY;
+}
+
 // Tier-2 allocator: when eboot .text padding or .bss slack is crowded (e.g. VI-Patch + Flying Cars),
-// run our tiny 142-byte BootMmapHook ONCE on the pad thread to mmap a private 32 KiB RWX+RW block,
-// then immediately unhook and wipe the temporary 142-byte stub back to zero.
+// run BootMmapHook ONCE on the pad thread to mmap a private 128 KiB block,
+// then immediately unhook and wipe the temporary stub back to zero.
 static bool alloc_private_rwx_block(const Ps5GameSession *s, uint64_t fn_mmap, uint64_t *out_blk)
 {
     if (!fn_mmap || !out_blk)
@@ -584,7 +846,7 @@ static bool alloc_private_rwx_block(const Ps5GameSession *s, uint64_t fn_mmap, u
     memset(&st, 0, sizeof(st));
     st.orig_pad_read_state = cur_got;
     st.fn_mmap = fn_mmap;
-    st.alloc_size = 0x8000u; // 32 KiB: [0..0x3000) cave, [0x3000..0x4000) PhoneShared, [0x4000..0x8000) CaveUiBlock
+    st.alloc_size = CAVE_PRIVATE_SIZE;
     st.state = 0u;
     st.result = 0u;
 
@@ -600,7 +862,9 @@ static bool alloc_private_rwx_block(const Ps5GameSession *s, uint64_t fn_mmap, u
         return false;
 
     uint64_t boot_fn = boot_cave + BOOT_CAVE_PAD_HOOK_OFF;
-    if (!raw_write(s, got_slot, &boot_fn, sizeof(boot_fn)))
+    uint64_t before_boot;
+    if (!raw_read(s, got_slot, &before_boot, sizeof(before_boot)) || before_boot != cur_got ||
+        !raw_write(s, got_slot, &boot_fn, sizeof(boot_fn)))
         return false;
 
     uint32_t done = 0u;
@@ -610,40 +874,39 @@ static bool alloc_private_rwx_block(const Ps5GameSession *s, uint64_t fn_mmap, u
             break;
     }
 
-    // Immediately restore GOT and wipe our 142-byte bootstrap stub + 40-byte state block!
-    raw_write(s, got_slot, &cur_got, sizeof(cur_got));
+    // Never erase executable storage while the GOT might still point to it.
+    uint64_t live_fn = 0;
+    if (!raw_read(s, got_slot, &live_fn, sizeof(live_fn)) || live_fn != boot_fn ||
+        !raw_write(s, got_slot, &cur_got, sizeof(cur_got)) ||
+        !raw_read(s, got_slot, &live_fn, sizeof(live_fn)) || live_fn != cur_got)
+        return false;
     usleep(50000);
+    if (!raw_read(s, boot_state_va + offsetof(BootMmapState, state), &done, 4) || done == 1u)
+        return false;
 
     uint64_t blk = 0u;
     if (done == 2u)
         raw_read(s, boot_state_va + offsetof(BootMmapState, result), &blk, 8);
 
-    uint8_t zeros[BOOT_CAVE_BLOB_SIZE];
-    memset(zeros, 0, sizeof(zeros));
-    raw_write(s, boot_cave, zeros, BOOT_CAVE_BLOB_SIZE);
-    memset(&st, 0, sizeof(st));
-    raw_write(s, boot_state_va, &st, sizeof(st));
-
-    if (blk < UINT64_C(0x100000)) {
-        ilog("Tier-2 mmap failed (done=%u result=0x%llx)", done, (unsigned long long)blk);
+    if (!zero_region(s, boot_cave, BOOT_CAVE_BLOB_SIZE) || !zero_region(s, boot_state_va, sizeof(st)))
         return false;
-    }
 
-    int mp = kernel_mprotect(s->pid, (intptr_t)blk, 0x4000u, PROT_READ | PROT_WRITE | PROT_EXEC);
-    // Touch all 32 KiB once via kernel_proc_copyin so every page is faulted in for phys_rw!
-    uint8_t *zpage = (uint8_t *)calloc(1, 0x4000u);
-    int wr = 0;
-    if (zpage) {
-        wr |= kernel_proc_copyin(s->pid, zpage, (intptr_t)blk, 0x4000u);
-        wr |= kernel_proc_copyin(s->pid, zpage, (intptr_t)(blk + 0x4000u), 0x4000u);
-        free(zpage);
-    }
-    uint32_t chk = 1u;
-    bool pr = phys_rw(s, blk + 0x7FFCu, &chk, 4, false);
-    ilog("Tier-2 private 32 KiB RWX block @ 0x%llx (mprotect=%d touch=%d phys=%d)",
-         (unsigned long long)blk, mp, wr, pr ? 1 : 0);
-    if (mp != 0 || wr != 0 || !pr || chk != 0u)
+    if (blk < UINT64_C(0x100000) ||
+        !ps5_cave_layout_valid(blk, GAME_CAVE_BLOB_SIZE, blk + CAVE_SHARED_OFFSET, true))
         return false;
+    if (kernel_mprotect(s->pid, (intptr_t)blk, CAVE_MAX_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        return false;
+    // Fault in every page, including both stream pages, before using phys_rw.
+    uint8_t *page = calloc(1, CAVE_PAGE_SIZE);
+    if (!page) return false;
+    bool ok = true;
+    for (size_t off = 0; ok && off < CAVE_PRIVATE_SIZE; off += CAVE_PAGE_SIZE) {
+        uint32_t chk = 1u;
+        ok = kernel_proc_copyin(s->pid, page, (intptr_t)(blk + off), CAVE_PAGE_SIZE) == 0 &&
+             phys_rw(s, blk + off + CAVE_PAGE_SIZE - sizeof(chk), &chk, sizeof(chk), false) && !chk;
+    }
+    free(page);
+    if (!ok) return false;
 
     *out_blk = blk;
     return true;
@@ -660,6 +923,16 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
         return false;
     }
 
+    // Only a validated prior PHON node can release a non-stock UI slot.
+    PhoneShared previous = {0};
+    UnlinkResult unlink = unlink_got_chain_node(s, &previous);
+    if (unlink == NODE_BUSY) {
+        set_err(s, "Cannot safely release the previous Phone Menu.");
+        return false;
+    }
+    if (!ui_available(s))
+        return false;
+
     uint64_t got_slot = s->eboot_base + GTA6_GOT_SCE_PAD_READ_STATE;
     uint64_t cur_got = 0;
     if (!raw_read(s, got_slot, &cur_got, sizeof(cur_got)) || cur_got < UINT64_C(0x100000)) {
@@ -668,32 +941,13 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
     }
 
     uint64_t acq_slot = s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_SLOT;
-    uint64_t orig_acq = 0;
-    raw_read(s, acq_slot, &orig_acq, sizeof(orig_acq));
+    const uint64_t orig_acq = s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_ORIG;
 
-    uint64_t cave_addr = 0u, shared_addr = 0u, preset_ui_addr = 0u;
-    uint32_t prev_cave_size = 0u;
-    bool is_mmap_cave = false;
-
-    // Cleanly unlink any previous PHON instance (leaving FLY6 or other hooks untouched!).
-    if (unlink_got_chain_node(s, PHONE_SHARED_MAGIC, &cave_addr, &prev_cave_size, &shared_addr,
-                              &preset_ui_addr, &is_mmap_cave, &orig_acq)) {
-        // Re-read current GOT head (which is now either real scePadReadState or FLY6!)
-        raw_read(s, got_slot, &cur_got, sizeof(cur_got));
-        if (!is_mmap_cave) {
-            // Zero ONLY the previous cave's exact byte size (never overrun an adjacent cave!).
-            if (cave_addr && prev_cave_size > 0u && prev_cave_size <= 16384u) {
-                uint8_t *z = (uint8_t *)calloc(1, prev_cave_size);
-                if (z) { raw_write(s, cave_addr, z, prev_cave_size); free(z); }
-            }
-            cave_addr = 0u;
-        } else {
-            // Reusing our own private 32 KiB RWX block on hot-reload: zero old cave/shared cleanly.
-            uint8_t *z = (uint8_t *)calloc(1, 0x4000u);
-            if (z) { raw_write(s, cave_addr, z, 0x4000u); free(z); }
-            // Leave preset_ui_addr untouched if non-zero (will be re-initialized cleanly)
-        }
-    }
+    uint64_t cave_addr = 0u, shared_addr = 0u, preset_ui_addr = 0u, preset_stream_addr = 0u;
+    bool is_mmap_cave = unlink == NODE_RELEASED && previous.is_mmap_cave &&
+                        previous.version == PHONE_CAVE_VERSION;
+    if (is_mmap_cave)
+        cave_addr = previous.cave_addr;
 
     uint64_t orig_pad = cur_got;
     uint64_t fn_time = resolve_target_sym(s->pid, "sceKernelGetProcessTime");
@@ -705,7 +959,7 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
         if (cave_addr && !shared_addr)
             shared_addr = find_zero_rw_block_in_ranges(s, sizeof(PhoneShared), 0x100u);
         if (!cave_addr || !shared_addr) {
-            // Tier-2 automatic fallback: private 32 KiB RWX+RW block via one-shot mmap stub!
+            // Tier-2 automatic fallback: private 128 KiB block via one-shot mmap stub!
             // Guarantees coexistence with VI-Patch + Flying Cars with ZERO .text/.bss collision!
             uint64_t blk = 0u;
             if (!alloc_private_rwx_block(s, fn_mmap, &blk)) {
@@ -713,12 +967,20 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
                 return false;
             }
             cave_addr = blk;
-            shared_addr = blk + 0x3000u;
-            preset_ui_addr = blk + 0x4000u;
             is_mmap_cave = true;
-            // Refresh orig_pad in case GOT changed during boot
-            raw_read(s, got_slot, &orig_pad, sizeof(orig_pad));
+            if (!raw_read(s, got_slot, &orig_pad, sizeof(orig_pad)) || orig_pad < UINT64_C(0x100000))
+                return false;
         }
+    }
+
+    if (is_mmap_cave) {
+        shared_addr = cave_addr + CAVE_SHARED_OFFSET;
+        preset_ui_addr = cave_addr + CAVE_UI_OFFSET;
+        preset_stream_addr = cave_addr + CAVE_STREAM_OFFSET;
+    }
+    if (!ps5_cave_layout_valid(cave_addr, GAME_CAVE_BLOB_SIZE, shared_addr, is_mmap_cave)) {
+        set_err(s, "Invalid cave or overlapping shared data.");
+        return false;
     }
 
     ilog("Installing PHON cave @ 0x%llx (%u B, %s), shared @ 0x%llx (%zu B), nextPad=0x%llx",
@@ -742,6 +1004,9 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
     init_sh.fn_mmap = fn_mmap;
     init_sh.ui_block_addr = preset_ui_addr;
     init_sh.ui_alloc_tried = (preset_ui_addr != 0u) ? 1u : 0u;
+    init_sh.stream_block_addr = preset_stream_addr;
+    init_sh.stream_alloc_tried = (preset_stream_addr != 0u) ? 1u : 0u;
+    init_sh.script_hook_active = 0u;
     init_sh.shared_size = (uint32_t)sizeof(PhoneShared);
     init_sh.is_mmap_cave = is_mmap_cave ? 1u : 0u;
     init_sh.c_32 = 32.0f;
@@ -790,19 +1055,11 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
 
     // 3. Atomically push our hook onto the head of GOT_scePadReadState.
     uint64_t hook_addr = cave_addr + GAME_CAVE_PAD_HOOK_OFF;
-    if (!raw_write(s, got_slot, &hook_addr, sizeof(hook_addr))) {
+    uint64_t live_pad;
+    if (!raw_read(s, got_slot, &live_pad, sizeof(live_pad)) || live_pad != orig_pad ||
+        !raw_write(s, got_slot, &hook_addr, sizeof(hook_addr))) {
         set_err(s, "Failed patching GOT_scePadReadState.");
         return false;
-    }
-
-    // 4. Hook Scaleform OnAcquire slot if it matches expected PPSA38500 original value.
-    uint64_t expected_acq = s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_ORIG;
-    if (orig_acq == expected_acq) {
-        uint64_t ui_hook = cave_addr + GAME_CAVE_UI_HOOK_OFF;
-        if (raw_write(s, acq_slot, &ui_hook, sizeof(ui_hook))) {
-            s->orig_on_acquire = orig_acq;
-            ilog("Hooked OnAcquire slot -> 0x%llx", (unsigned long long)ui_hook);
-        }
     }
 
     s->cave_addr = cave_addr;
@@ -810,6 +1067,61 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
     s->orig_pad_read_state = orig_pad;
     s->is_mmap_cave = is_mmap_cave;
     s->attached = true;
+
+    // Setup may have taken several frames. Never use the earlier UI sample
+    // here or tell the caller that a controller-only attachment succeeded.
+    uint64_t ui_hook = cave_addr + GAME_CAVE_UI_HOOK_OFF;
+    if (!ui_available(s)) {
+        ps5_injector_detach(s);
+        return false;
+    }
+    if (raw_write(s, acq_slot, &ui_hook, sizeof(ui_hook)))
+        s->orig_on_acquire = orig_acq;
+    s->ui_owner = ps5_injector_ui_owner(s);
+    if (!s->orig_on_acquire || s->ui_owner != PHONE_UI_OURS) {
+        snprintf(s->last_error, sizeof(s->last_error), "Could not confirm Phone Menu UI ownership.");
+        ps5_injector_detach(s);
+        return false;
+    }
+    ilog("Hooked OnAcquire slot -> 0x%llx", (unsigned long long)ui_hook);
+
+    // Optional script-thread hook at GTA6_RVA_SCRIPT_TICK_CALL_SITE for live Stream Effects.
+    // Only patches when the exact stock `call GTA6_RVA_PHYSICS_LOCK` bytes are verified.
+    uint64_t site_va = s->eboot_base + GTA6_RVA_SCRIPT_TICK_CALL_SITE;
+    uint8_t orig5[5] = {0};
+    uint8_t patch5[5] = {0};
+    uint8_t tramp[CAVE_TRAMP_SIZE], verify_stub[CAVE_TRAMP_SIZE], live[5];
+    uint64_t target = cave_addr + GAME_CAVE_SCRIPT_HOOK_OFF;
+    uint64_t tramp_va = ps5_script_needs_trampoline(site_va, target) ?
+                        find_zero_text_gap(s, sizeof(tramp), 16u) : 0u;
+    if (raw_read(s, site_va, orig5, sizeof(orig5)) &&
+        ps5_build_script_trampoline(s->eboot_base, site_va, tramp_va, target, orig5, patch5, tramp)) {
+        uint32_t one = 1u;
+        bool stub_ok = !tramp_va || (raw_write(s, tramp_va, tramp, sizeof(tramp)) &&
+                       raw_read(s, tramp_va, verify_stub, sizeof(tramp)) &&
+                       !memcmp(verify_stub, tramp, sizeof(tramp)));
+        if (stub_ok && raw_read(s, site_va, live, sizeof(live)) && !memcmp(live, orig5, sizeof(live)) &&
+            raw_write(s, site_va, patch5, sizeof(patch5)) && raw_read(s, site_va, live, sizeof(live)) &&
+            !memcmp(live, patch5, sizeof(live)) &&
+            raw_write(s, shared_addr + offsetof(PhoneShared, script_hook_active), &one, sizeof(one))) {
+            s->script_hook_installed = true;
+            ilog("ScriptTick target 0x%llx, trampoline 0x%llx",
+                 (unsigned long long)target, (unsigned long long)tramp_va);
+        } else {
+            // A failed readback may follow a successful call-site write.
+            // Do not clear the stub until stock bytes have been confirmed.
+            if (raw_read(s, site_va, live, sizeof(live)) && !memcmp(live, orig5, sizeof(live))) {
+                if (tramp_va && stub_ok) zero_region(s, tramp_va, sizeof(tramp));
+            } else if (!release_script(s, &init_sh)) {
+                set_err(s, "Unable to verify ScriptTick rollback.");
+                ps5_injector_detach(s);
+                return false;
+            }
+        }
+    }
+    if (!s->script_hook_installed)
+        ilog("ScriptTick unavailable, continuing with RW-only effects.");
+
     ilog("Attached cleanly! GOT_scePadReadState -> 0x%llx (chained -> 0x%llx)",
          (unsigned long long)hook_addr, (unsigned long long)orig_pad);
     return true;
@@ -821,43 +1133,29 @@ void ps5_injector_detach(Ps5GameSession *s)
         return;
     if (ps5_injector_process_alive(s)) {
         uint64_t live_phone_obj = 0u;
-        bool phone_live = ps5_injector_find_phone_movie(s, &live_phone_obj, NULL);
-        if (s->orig_on_acquire && s->ui_block_addr && phone_live) {
-            ps5_injector_set_native_label_visible(s, true);
+        ps5_injector_find_movies(s, &live_phone_obj, NULL, NULL);
+        bool phone_live = live_phone_obj != 0;
+        if (s->orig_on_acquire && s->ui_block_addr &&
+            ps5_injector_ui_owner(s) == PHONE_UI_OURS) {
+            if (phone_live) ps5_injector_set_native_label_visible(s, true);
             uint32_t one = 1u;
             uint32_t hide_seq = UINT32_C(0x7FFFFFFF);
             raw_write(s, s->ui_block_addr + offsetof(CaveUiBlock, hide_all), &one, sizeof(one));
             raw_write(s, s->ui_block_addr + offsetof(CaveUiBlock, render_seq), &hide_seq, sizeof(hide_seq));
-            usleep(60000);
+            // Give both movies an acquire, including when the phone is closed.
+            for (unsigned i = 0; i < 12; ++i) {
+                usleep(10000);
+                uint32_t hidden = 0;
+                if (i >= 5 && raw_read(s, s->ui_block_addr + offsetof(CaveUiBlock, hud_hidden),
+                                       &hidden, sizeof(hidden)) && hidden) break;
+            }
         }
 
         // Unlink ONLY our own PHON node from the GOT chain so FLY6 (if chained above us) stays intact!
-        if (!unlink_got_chain_node(s, PHONE_SHARED_MAGIC, NULL, NULL, NULL, NULL, NULL, NULL)) {
-            uint32_t zero = 0u;
-            raw_write(s, s->shared_addr + offsetof(PhoneShared, ready), &zero, sizeof(zero));
-            uint64_t cur_got = 0u;
-            if (raw_read(s, s->eboot_base + GTA6_GOT_SCE_PAD_READ_STATE, &cur_got, sizeof(cur_got)) &&
-                cur_got == s->cave_addr + GAME_CAVE_PAD_HOOK_OFF) {
-                raw_write(s, s->eboot_base + GTA6_GOT_SCE_PAD_READ_STATE,
-                          &s->orig_pad_read_state, sizeof(uint64_t));
-            }
-            if (s->orig_on_acquire)
-                raw_write(s, s->eboot_base + GTA6_RVA_UI_ON_ACQUIRE_SLOT,
-                          &s->orig_on_acquire, sizeof(uint64_t));
-            usleep(80000);
-        }
-
-        if (!s->is_mmap_cave) {
-            uint8_t *zbuf = (uint8_t *)calloc(1, GAME_CAVE_BLOB_SIZE);
-            if (zbuf && s->cave_addr)
-                raw_write(s, s->cave_addr, zbuf, GAME_CAVE_BLOB_SIZE);
-            free(zbuf);
-            PhoneShared zsh;
-            memset(&zsh, 0, sizeof(zsh));
-            if (s->shared_addr)
-                raw_write(s, s->shared_addr, &zsh, sizeof(zsh));
-        }
-        ilog("Detached PHON cleanly (phone_live=%u, mmap=%u)",
+        if (unlink_got_chain_node(s, NULL) != NODE_RELEASED)
+            ilog("Ownership changed or unreadable. Leaving Phone Menu storage intact.");
+        s->script_hook_installed = false;
+        ilog("Detached PHON (phone_live=%u, mmap=%u)",
              phone_live ? 1u : 0u, s->is_mmap_cave ? 1u : 0u);
     }
     s->attached = false;
@@ -937,10 +1235,21 @@ size_t ps5_injector_dump_ui_movies(const Ps5GameSession *s, char *out, size_t ca
     return pos;
 }
 
-bool ps5_injector_find_phone_movie(const Ps5GameSession *s, uint64_t *out_obj, uint64_t *out_movie)
+static bool movie_pointer(const Ps5GameSession *s, uint64_t addr, uint64_t *out, bool *complete)
+{
+    if (!raw_read(s, addr, out, sizeof(*out))) {
+        *complete = false;
+        return false;
+    }
+    return *out >= UINT64_C(0x100000);
+}
+
+bool ps5_injector_find_movies(const Ps5GameSession *s, uint64_t *out_obj,
+                              uint64_t *out_movie, HudCandidates *hud)
 {
     if (out_obj) *out_obj = 0;
     if (out_movie) *out_movie = 0;
+    if (hud) memset(hud, 0, sizeof(*hud));
     if (!s || !s->attached)
         return false;
 
@@ -948,53 +1257,92 @@ bool ps5_injector_find_phone_movie(const Ps5GameSession *s, uint64_t *out_obj, u
     uint32_t count = 0;
     if (!raw_read(s, s->eboot_base + GTA6_RVA_UI_MOVIE_LIST, &list, 8) || list < UINT64_C(0x100000))
         return false;
-    if (!raw_read(s, list + 0x1Cu, &count, 4) || count == 0)
+    if (!raw_read(s, list + 0x1Cu, &count, 4))
         return false;
+    if (!count) return true;
     if (!raw_read(s, list + 0x20u, &entries, 8) || entries < UINT64_C(0x100000))
         return false;
 
+    bool found = false;
     uint32_t lim = count < 64u ? count : 64u;
+    bool complete = count == lim;
     for (uint32_t i = 0; i < lim; ++i) {
         uint64_t entry = 0, obj = 0, desc = 0, info = 0, name_ptr = 0;
-        if (!raw_read(s, entries + (uint64_t)i * 8u, &entry, 8) || entry < UINT64_C(0x100000)) continue;
-        if (!raw_read(s, entry + 0x1348u, &obj, 8) || obj < UINT64_C(0x100000)) continue;
-        if (!raw_read(s, obj + 0xC0u, &desc, 8) || desc < UINT64_C(0x100000)) continue;
-        if (!raw_read(s, desc + 0x48u, &info, 8) || info < UINT64_C(0x100000)) continue;
-        if (!raw_read(s, info + 0x68u, &name_ptr, 8) || name_ptr < UINT64_C(0x100000)) continue;
+        if (!movie_pointer(s, entries + (uint64_t)i * 8u, &entry, &complete) ||
+            !movie_pointer(s, entry + 0x1348u, &obj, &complete) ||
+            !movie_pointer(s, obj + 0xC0u, &desc, &complete) ||
+            !movie_pointer(s, desc + 0x48u, &info, &complete) ||
+            !movie_pointer(s, info + 0x68u, &name_ptr, &complete)) continue;
         char name[96];
         memset(name, 0, sizeof(name));
-        raw_read(s, name_ptr, name, sizeof(name) - 1);
-        if (strstr(name, ",1379793,")) {
-            uint64_t movie = 0;
-            raw_read(s, desc + 0x18u, &movie, 8);
+        if (!raw_read(s, name_ptr, name, sizeof(name) - 1)) {
+            complete = false;
+            continue;
+        }
+        if (hud && strstr(name, ",777088,") && strstr(name, "(1063842)"))
+            hud->hud_pause_hide = 1;
+        bool phone = strstr(name, ",1379793,") != NULL;
+        if (!phone && (!hud || !ps5_hud_candidate(name))) continue;
+        uint64_t movie = 0;
+        if (!movie_pointer(s, desc + 0x18u, &movie, &complete)) continue;
+        if (phone) {
+            if (found) continue;
             if (out_obj) *out_obj = obj;
             if (out_movie) *out_movie = movie;
-            return true;
-        }
+            found = true;
+            if (!hud) break;
+        } else if (hud->count < HUD_MAX_MOVIES) {
+            hud->movies[hud->count++] = (HudMovie){obj, movie};
+        } else complete = false;
     }
-    return false;
+    return complete;
+}
+
+bool ps5_injector_publish_hud(const Ps5GameSession *s, const HudCandidates *hud, uint32_t seq)
+{
+    if (!s || !s->attached || !s->ui_block_addr || !hud) return false;
+    uint64_t addr = s->ui_block_addr + offsetof(CaveUiBlock, hud_candidates_seq);
+    uint32_t writing = seq - 1;
+    return raw_write(s, addr, &writing, sizeof(writing)) &&
+           raw_write(s, s->ui_block_addr + offsetof(CaveUiBlock, hud_candidates), hud, sizeof(*hud)) &&
+           raw_write(s, addr, &seq, sizeof(seq));
 }
 
 bool ps5_injector_init_ui_block(Ps5GameSession *s, uint64_t ui_block_addr)
 {
-    if (!s || !s->attached || ui_block_addr < UINT64_C(0x100000))
+    if (!s || !s->attached || ui_block_addr < UINT64_C(0x100000) ||
+        (s->is_mmap_cave && ui_block_addr != s->cave_addr + CAVE_UI_OFFSET))
         return false;
-    CaveUiBlock *init_ui = (CaveUiBlock *)calloc(1, sizeof(CaveUiBlock));
-    if (!init_ui)
+    CaveUiBlock *old = malloc(sizeof(*old));
+    if (!old) return false;
+    if (!raw_read(s, ui_block_addr, old, sizeof(*old))) {
+        free(old);
         return false;
-    static const char *const kUiStrs[UI_STR_COUNT] = {
-        "x", "y", "width", "height", "alpha", "backgroundColor", "scaleX",
-        "root", "flash.text.TextField", "addChild", "removeChild",
-        "visible", "background", "embedFonts", "htmlText",
-        "multiline", "selectable", "mouseEnabled", "tabEnabled",
-        "flash.display.Shape", "graphics", "clear", "beginFill", "drawEllipse", "endFill",
-        "moveTo", "lineTo"
-    };
-    for (int i = 0; i < UI_STR_COUNT; ++i)
-        strncpy(init_ui->str[i], kUiStrs[i], sizeof(init_ui->str[i]) - 1);
-    init_ui->child0_children = -1;
+    }
+    HudCandidates live = {0};
+    if (old->hud_root_ok == 1 && old->hud_target_obj && old->hud_movie &&
+        !ps5_injector_find_movies(s, NULL, NULL, &live) &&
+        !hud_has_movie(&live, old->hud_target_obj, old->hud_movie)) {
+        // An incomplete scan cannot establish that the movie unloaded.
+        free(old);
+        return false;
+    }
 
-    bool ok = raw_write(s, ui_block_addr, init_ui, sizeof(CaveUiBlock));
+    // Reuse the heap snapshot. Never write stale linkage over a live list,
+    // even at the same address: the engine may have linked another value.
+    CaveUiBlock *init_ui = old;
+    bool keep = ps5_prepare_ui_block(init_ui, &live);
+    size_t tail = offsetof(CaveUiBlock, tag_prefix);
+    size_t banner = offsetof(CaveUiBlock, hud_banner_val);
+    size_t after = banner + sizeof(CaveUiVal);
+    bool ok = raw_write(s, ui_block_addr, init_ui, offsetof(CaveUiBlock, _retired_before_hud)) &&
+              raw_write(s, ui_block_addr + tail, (uint8_t *)init_ui + tail,
+                        (keep ? banner : sizeof(*init_ui)) - tail);
+    if (ok && keep)
+        ok = raw_write(s, ui_block_addr + after, (uint8_t *)init_ui + after, sizeof(*init_ui) - after);
+    if (ok && !keep)
+        ok = raw_write(s, ui_block_addr + offsetof(CaveUiBlock, hud_vals),
+                       init_ui->hud_vals, sizeof(init_ui->hud_vals));
     free(init_ui);
     if (!ok)
         return false;
@@ -1081,73 +1429,32 @@ bool ps5_injector_set_native_label_visible(const Ps5GameSession *s, bool visible
     return raw_write(s, tc + 0x40u, &next_fl, 4);
 }
 
-bool ps5_injector_read_phone_home_state(const Ps5GameSession *s,
-                                        int32_t *out_child_count,
-                                        int *out_selected_app,
-                                        int *out_home_child_idx,
-                                        int hijack_app_idx,
-                                        float out_hijack_box[4])
+bool ps5_injector_read_phone_home_state(const Ps5GameSession *s, PhoneHomeSample *out)
 {
-    if (out_child_count) *out_child_count = -1;
-    if (out_selected_app) *out_selected_app = -1;
-    if (out_home_child_idx) *out_home_child_idx = -1;
-    if (out_hijack_box) memset(out_hijack_box, 0, sizeof(float) * 4u);
-    if (!s || !s->attached || !s->ui_block_addr)
+    if (!s || !s->attached || !s->ui_block_addr || !out)
         return false;
 
     uint64_t harr = 0, hcnt = 0;
-    int home_idx = -1;
-    if (!find_home_container(s, &harr, &hcnt, &home_idx))
+    memset(out, 0, sizeof(*out));
+    if (!find_home_container(s, &harr, &hcnt, &out->home_index))
+        return false;
+    out->child_count = (int)hcnt;
+    int n = out->child_count - PHONE_FIRST_ICON;
+    if (n <= PHONE_HIJACK_APP_IDX || n > PHONE_HOME_MAX_ITEMS)
+        return true;
+
+    uint64_t ents[PHONE_HOME_MAX_ITEMS * 2];
+    if (!raw_read(s, harr + PHONE_FIRST_ICON * 16u, ents, (size_t)n * 16u))
         return false;
 
-    if (out_child_count) *out_child_count = (int32_t)hcnt;
-    if (out_home_child_idx) *out_home_child_idx = home_idx;
-    if (hcnt < 24u || hcnt > 39u)
-        return true;
-
-    int na = (int)hcnt - 23;
-    if (na > CAVE_UI_MAX_STOCK_APPS) na = CAVE_UI_MAX_STOCK_APPS;
-
-    uint64_t ents[CAVE_UI_MAX_STOCK_APPS * 2];
-    memset(ents, 0, sizeof(ents));
-    if (!raw_read(s, harr + 23u * 16u, ents, (size_t)na * 16u))
-        return true;
-
-    const float twips_to_sx = (512.0f / 864.0f) / 20.0f;
-    const float twips_to_sy = (1024.0f / 1536.0f) / 20.0f;
-    int best_a = -1;
-    float best_w = 0.0f, second_w = 0.0f;
-
-    for (int a = 0; a < na; ++a) {
-        uint64_t ap = ents[a * 2];
+    for (int i = 0; i < n; ++i) {
+        uint64_t ap = ents[i * 2];
         if (ap < UINT64_C(0x100000)) continue;
         uint64_t rn = 0, nd = 0;
-        float bb[4] = {0};
         if (!raw_read(s, ap + 0x48u, &rn, 8) || rn < UINT64_C(0x100000)) continue;
         if (!raw_read(s, rn + 0x28u, &nd, 8) || nd < UINT64_C(0x100000)) continue;
-        if (!raw_read(s, nd + 0x50u, bb, sizeof(bb))) continue;
-
-        float w_px = (bb[2] - bb[0]) * 0.05f;
-        float h_px = (bb[3] - bb[1]) * 0.05f;
-        if (w_px > 144.3f && w_px < 170.0f && h_px > 144.3f && h_px < 170.0f) {
-            if (w_px > best_w) {
-                second_w = best_w;
-                best_w = w_px;
-                best_a = a;
-            } else if (w_px > second_w) {
-                second_w = w_px;
-            }
-        }
-        if (a == hijack_app_idx && out_hijack_box && w_px > 100.0f && h_px > 100.0f) {
-            out_hijack_box[0] = bb[0] * twips_to_sx;
-            out_hijack_box[1] = bb[1] * twips_to_sy;
-            out_hijack_box[2] = bb[2] * twips_to_sx;
-            out_hijack_box[3] = bb[3] * twips_to_sy;
-        }
+        out->measured[i] = raw_read(s, nd + 0x50u, out->bounds[i], sizeof(out->bounds[i]));
     }
-
-    if (out_selected_app && best_a >= 0 && best_w > second_w + 0.25f)
-        *out_selected_app = best_a;
     return true;
 }
 
@@ -1986,6 +2293,69 @@ bool ps5_injector_write_command(const Ps5GameSession *s,
     if (!raw_write(s, s->shared_addr + offsetof(PhoneShared, cmd), &payload, sizeof(payload)))
         return false;
     return raw_write(s, s->shared_addr + offsetof(PhoneShared, cmd_seq), &next_cmd_seq, sizeof(next_cmd_seq));
+}
+
+bool ps5_injector_init_stream_block(Ps5GameSession *s, uint64_t stream_block_addr)
+{
+    if (!s || !s->attached || stream_block_addr < UINT64_C(0x100000) ||
+        (s->is_mmap_cave && stream_block_addr != s->cave_addr + CAVE_STREAM_OFFSET))
+        return false;
+    StreamIpcBlock *init_st = (StreamIpcBlock *)calloc(1, sizeof(StreamIpcBlock));
+    if (!init_st)
+        return false;
+    init_st->magic = STREAM_IPC_MAGIC;
+    init_st->version = STREAM_IPC_VERSION;
+    init_st->ready = 0u;
+    init_st->c_32 = 32.0f;
+    init_st->c_zero = 0.0f;
+    init_st->c_light_intensity = 4.0f;
+    init_st->c_spawn_offset = 0.75f;
+    init_st->c_scan_r2 = 900.0f;
+    init_st->nametags_enabled = 1;
+    init_st->overlay_enabled = 1;
+
+    bool ok = raw_write(s, stream_block_addr, init_st, sizeof(StreamIpcBlock));
+    free(init_st);
+    if (!ok)
+        return false;
+    uint32_t one = 1u;
+    if (!raw_write(s, stream_block_addr + offsetof(StreamIpcBlock, ready), &one, sizeof(one)))
+        return false;
+    s->stream_block_addr = stream_block_addr;
+    ilog("Initialized StreamIpcBlock @ 0x%llx (%zu B)",
+         (unsigned long long)stream_block_addr, sizeof(StreamIpcBlock));
+    return true;
+}
+
+bool ps5_injector_read_stream_ipc(const Ps5GameSession *s, StreamIpcBlock *out)
+{
+    if (!s || !s->attached || !s->stream_block_addr || !out)
+        return false;
+    return raw_read(s, s->stream_block_addr, out, sizeof(*out));
+}
+
+bool ps5_injector_write_stream_ipc_range(const Ps5GameSession *s, size_t offset,
+                                         const void *src, size_t len)
+{
+    if (!s || !s->attached || !s->stream_block_addr || !src || len == 0u)
+        return false;
+    if (offset > sizeof(StreamIpcBlock) || len > sizeof(StreamIpcBlock) - offset)
+        return false;
+    return raw_write(s, s->stream_block_addr + offset, src, len);
+}
+
+bool ps5_injector_read_mem(const Ps5GameSession *s, uint64_t va, void *dst, size_t len)
+{
+    if (!s || !s->attached)
+        return false;
+    return raw_read(s, va, dst, len);
+}
+
+bool ps5_injector_write_mem(const Ps5GameSession *s, uint64_t va, const void *src, size_t len)
+{
+    if (!s || !s->attached)
+        return false;
+    return raw_write(s, va, src, len);
 }
 
 #endif

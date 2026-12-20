@@ -1,10 +1,14 @@
 #include "addons.h"
 #include "cave_ipc.h"
 #include "gta6_offsets.h"
+#include "garage.h"
+#include "creator_host.h"
 #include "http_server.h"
 #include "phone_app.h"
 #include "player_stats.h"
 #include "ps5_injector.h"
+#include "ps5_stream_world.h"
+#include "stream_trigger.h"
 #include "vanilla_cheats.h"
 #include "vehicles.h"
 
@@ -19,6 +23,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -27,6 +32,7 @@
 #include <unistd.h>
 
 #define DATA_DIR  "/data/gta6-phone-menu"
+#define GARAGE_PATH DATA_DIR "/garage.json"
 #define LOG_PATH  DATA_DIR "/payload.log"
 #define LOCK_PORT 47997
 #define PROC_NAME "gta6-phone.elf"
@@ -50,6 +56,10 @@ typedef enum {
 
 typedef struct {
     SpawnPhase phase;
+    GarageCar finish_car;
+    unsigned finish_op;
+    uint32_t launch_seq;
+    bool cancelled;
     uint16_t vehicle_id;
     uint64_t hash;
     const char *name;
@@ -58,6 +68,7 @@ typedef struct {
     uint32_t rpc_seq;
     // Post-spawn ground settle (drops newly spawned vehicles cleanly onto wheels):
     bool settle_active;
+    char tag_label[48];
     bool settle_in_veh;
     bool settle_is_aircraft;
     uint32_t settle_handle;
@@ -159,6 +170,11 @@ typedef struct {
     int32_t direct_cf_applied_idx;
     uint64_t last_cf_tick_us;
 
+    StreamEffects stream;
+    Ps5StreamWorld ps5_world;
+    bool stream_world_bound;
+    bool stream_world_has_script;
+    uint64_t plane_hint_second;
     uint64_t last_fly_poll_us;
     uint64_t last_phys_poll_us;
     uint64_t last_patch_poll_us;
@@ -169,17 +185,31 @@ typedef struct {
     uint64_t phone_obj;
     uint64_t phone_movie;
     uint32_t phone_gen;
+    HudCandidates hud;
+    uint32_t hud_seq;
+    bool nametags_enabled, overlay_enabled;
+    uint64_t last_legacy_poll_us;
     uint32_t render_seq;
     uint32_t last_root_ok;
     uint32_t last_created;
     uint32_t last_render_count;
     int32_t last_child0_children;
-    int32_t home_child0_count;
-    int last_native_selected;
-    int home_child_idx;
-    float hijack_box[4];
+    PhoneHome home;
+    bool pause_map;
+    uint32_t map_returns;
+    uint32_t home_changes;
+    uint32_t home_gaps;
+    uint32_t movie_recoveries;
     uint16_t pending_http_cheat_id;
     uint16_t pending_http_vehicle_id;
+    char pending_vehicle_tag[48];
+    Garage garage;
+    CreatorHost creators;
+    bool garage_ok, monitor_sandbox, finish_pending;
+    uint32_t garage_seq, garage_slot, launch_seen, pending_launch;
+    uint64_t launch_after_us;
+    unsigned pending_finish;
+    GarageCar pending_car;
     uint16_t completed_cheat_id;
     uint16_t completed_vehicle_id;
     bool save_guard_enabled;
@@ -191,8 +221,12 @@ typedef struct {
     uint64_t last_acq_calls;
     uint64_t hook_calls;
     bool attached;
+    bool ui_conflict;
     bool in_gameplay;
     bool ui_force_push;
+    uint32_t last_ped_handle;
+    PhonePowerState powers;
+    bool local_powers;
     Ps5GameSession *sess;
 } PhoneRuntime;
 
@@ -287,18 +321,25 @@ static uint64_t monotonic_us(void)
     return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)ts.tv_nsec / UINT64_C(1000);
 }
 
+#ifndef PHONE_MENU_VERSION
+#define PHONE_MENU_VERSION "0.3"
+#endif
+
 static size_t http_status(void *ctx, char *out, size_t cap)
 {
     const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
     if (!rt)
         return (size_t)snprintf(out, cap, "{\"attached\":false}\n");
+    char stream[224];
+    if (!stream_status_json(&rt->stream, stream, sizeof(stream))) return 0;
     return (size_t)snprintf(out, cap,
-        "{\"mod\":\"gta6-phone-menu\",\"version\":\"0.2\",\"attached\":%s,\"in_gameplay\":%s,"
-        "\"phone_open\":%s,\"app_open\":%s,\"page\":%d,\"page_title\":\"%s\","
+        "{\"mod\":\"gta6-phone-menu\",\"version\":\"" PHONE_MENU_VERSION "\",\"attached\":%s,\"in_gameplay\":%s,"
+        "\"ui_conflict\":%s,\"phone_open\":%s,\"app_open\":%s,\"page\":%d,\"page_title\":\"%s\","
         "\"vehicle_count\":%d,\"vehicle_categories\":%d,"
         "\"direct_toggles\":%" PRIu32 ",\"direct_cf\":%d,"
         "\"save_guard_enabled\":%s,\"save_guard_clears\":%" PRIu32 ","
         "\"cheat_unlock_enabled\":%s,\"cheat_unlock_count\":%" PRIu32 ","
+        "\"nametags_enabled\":%s,\"overlay_enabled\":%s,\"stream\":%s,"
         "\"addons\":{\"flying_cars\":%s,\"flying_enabled\":%s,"
         "\"physique\":%s,\"physique_fat_tier\":\"%s\",\"physique_muscle_tier\":\"%s\","
         "\"physique_modified\":%" PRIu32 ",\"vipatch\":%s,\"vipatch_owntog\":%s,"
@@ -308,6 +349,7 @@ static size_t http_status(void *ctx, char *out, size_t cap)
         "\"hook_calls\":%" PRIu64 "}\n",
         rt->attached ? "true" : "false",
         rt->in_gameplay ? "true" : "false",
+        rt->ui_conflict ? "true" : "false",
         rt->app.phone_open ? "true" : "false",
         rt->app.app_open ? "true" : "false",
         (int)phone_app_current_page(&rt->app),
@@ -319,6 +361,7 @@ static size_t http_status(void *ctx, char *out, size_t cap)
         rt->save_guard_clears,
         rt->cheat_unlock_enabled ? "true" : "false",
         rt->cheat_unlock_enabled ? rt->unlock_cache.entry_count : 0u,
+        rt->nametags_enabled ? "true" : "false", rt->overlay_enabled ? "true" : "false", stream,
         rt->addons.fly.detected ? "true" : "false",
         rt->addons.fly.enabled ? "true" : "false",
         rt->addons.phys.detected ? "true" : "false",
@@ -348,7 +391,10 @@ static size_t http_phone(void *ctx, char *out, size_t cap)
         "\"busy_cheat_id\":%u,\"busy_vehicle_id\":%u,\"stats_busy\":%s,"
         "\"ui_block\":\"0x%" PRIx64 "\",\"phone_obj\":\"0x%" PRIx64 "\","
         "\"root_ok\":%" PRIu32 ",\"created_count\":%" PRIu32 ",\"render_count\":%" PRIu32 ","
-        "\"child0_children\":%" PRId32 ",\"acq_calls\":%" PRIu64 "}\n",
+        "\"child0_children\":%" PRId32 ",\"acq_calls\":%" PRIu64 ","
+        "\"pause_map\":%s,\"map_returns\":%" PRIu32 ","
+        "\"home_apps\":%d,\"home_changes\":%" PRIu32 ",\"home_gaps\":%" PRIu32 ","
+        "\"movie_recoveries\":%" PRIu32 "}\n",
         rt->app.phone_open ? "true" : "false",
         rt->app.on_home_screen ? "true" : "false",
         rt->app.app_open ? "true" : "false",
@@ -358,7 +404,7 @@ static size_t http_phone(void *ctx, char *out, size_t cap)
         phone_app_current_param(&rt->app),
         phone_app_selected_row(&rt->app),
         phone_app_scroll_top(&rt->app),
-        rt->last_native_selected,
+        rt->home.selected,
         rt->app.font_id,
         (unsigned)rt->seq.active_id,
         (unsigned)(rt->spawn.phase != SPAWN_IDLE ? rt->spawn.vehicle_id : 0u),
@@ -369,7 +415,13 @@ static size_t http_phone(void *ctx, char *out, size_t cap)
         rt->last_created,
         rt->last_render_count,
         rt->last_child0_children,
-        rt->last_acq_calls);
+        rt->last_acq_calls,
+        rt->pause_map ? "true" : "false",
+        rt->map_returns,
+        rt->home.app_count,
+        rt->home_changes,
+        rt->home_gaps,
+        rt->movie_recoveries);
 }
 
 static size_t http_ui_dump(void *ctx, char *out, size_t cap)
@@ -479,7 +531,7 @@ static bool http_cmd(void *ctx, const char *cmd, int val)
     if (!rt || !cmd)
         return false;
     if (!strcmp(cmd, "open")) {
-        if (val && (!rt->attached || !rt->app.phone_open || !rt->app.on_home_screen))
+        if (val && (!rt->attached || !rt->app.phone_open || !rt->app.on_home_screen || rt->pause_map))
             return false;
         phone_app_set_open(&rt->app, val != 0);
         rt->ui_force_push = true;
@@ -494,6 +546,7 @@ static bool http_cmd(void *ctx, const char *cmd, int val)
         return false;
     if (!strcmp(cmd, "cheat") || !strcmp(cmd, "vehicle")) {
         if (rt->seq.phase != VSEQ_IDLE || rt->spawn.phase != SPAWN_IDLE || rt->max_stats.active ||
+            (rt->spawn.settle_active && rt->spawn.finish_op) || rt->finish_pending ||
             rt->pending_http_cheat_id || rt->pending_http_vehicle_id)
             return false;
         if (!strcmp(cmd, "cheat")) {
@@ -504,6 +557,7 @@ static bool http_cmd(void *ctx, const char *cmd, int val)
         } else {
             if (val < 1 || val > vehicle_count()) return false;
             rt->pending_http_vehicle_id = (uint16_t)val;
+            rt->pending_vehicle_tag[0] = 0;
         }
         return true;
     }
@@ -522,6 +576,639 @@ static bool http_cmd(void *ctx, const char *cmd, int val)
         return ok;
     }
     return false;
+}
+
+static bool stream_plane(void *ctx)
+{
+    return http_cmd(ctx, "vehicle", FX_PLANE_ID);
+}
+
+static bool stream_op_read_mem(void *ctx, uint64_t va, void *dst, size_t len)
+{
+    const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
+    return rt && rt->sess && ps5_injector_read_mem(rt->sess, va, dst, len);
+}
+
+static bool stream_op_write_mem(void *ctx, uint64_t va, const void *src, size_t len)
+{
+    const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
+    return rt && rt->sess && ps5_injector_write_mem(rt->sess, va, src, len);
+}
+
+static bool stream_op_read_ipc(void *ctx, StreamIpcBlock *out)
+{
+    const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
+    return rt && rt->sess && ps5_injector_read_stream_ipc(rt->sess, out);
+}
+
+static bool stream_op_write_ipc_range(void *ctx, size_t offset, const void *src, size_t len)
+{
+    const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
+    return rt && rt->sess && ps5_injector_write_stream_ipc_range(rt->sess, offset, src, len);
+}
+
+static bool stream_op_lookup_model(void *ctx, uint64_t model_hash, uint32_t *out_idx)
+{
+    const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
+    return rt && rt->sess && ps5_injector_lookup_model(rt->sess, model_hash, out_idx);
+}
+
+static bool stream_want_scan(const PhoneRuntime *rt)
+{
+    if (!rt || !rt->attached || !rt->in_gameplay || rt->pause_map)
+        return false;
+    if (rt->stream.remote || rt->stream.active == FX_METEORS || rt->stream.active == FX_VORTEX)
+        return true;
+    return rt->app.app_open && phone_app_current_page(&rt->app) == PHONE_PAGE_STREAM;
+}
+
+static void stream_bind_live_world(PhoneRuntime *rt, bool has_script_hook)
+{
+    if (!rt || !rt->sess || rt->stream.active || rt->stream.remote)
+        return;
+    if (rt->stream_world_bound && rt->stream_world_has_script == has_script_hook)
+        return;
+    Ps5StreamOps ops = {
+        .ctx = rt,
+        .eboot_base = rt->sess->eboot_base,
+        .read_mem = stream_op_read_mem,
+        .write_mem = stream_op_write_mem,
+        .read_ipc = stream_op_read_ipc,
+        .write_ipc_range = stream_op_write_ipc_range,
+        .lookup_model = stream_op_lookup_model
+    };
+    ps5_stream_world_init(&rt->ps5_world, &ops, has_script_hook);
+    if (stream_bind(&rt->stream, &rt->ps5_world.host)) {
+        rt->stream_world_bound = true;
+        rt->stream_world_has_script = has_script_hook;
+        if (has_script_hook && !ps5_stream_world_overlay_enabled(&rt->ps5_world, rt->overlay_enabled))
+            plog("Could not sync HUD overlay setting");
+        rt->ui_force_push = true;
+        phone_app_mark_dirty(&rt->app);
+        plog("Stream Effects bound: supported=%" PRIu32 " script_hook=%d",
+             rt->stream.supported, has_script_hook ? 1 : 0);
+    }
+}
+
+static void load_creator_files(PhoneRuntime *rt)
+{
+    creator_init(&rt->creators, DATA_DIR "/props.json", DATA_DIR "/teleports.json");
+    if (!rt->creators.builds_ok) plog("Builds unavailable. Check props.json and its .bad backup");
+    if (!rt->creators.locations_ok) plog("Locations unavailable. Check teleports.json and its .bad backup");
+    rt->garage_ok = garage_load(&rt->garage, GARAGE_PATH);
+    if (!rt->garage_ok) plog("Garage file invalid or unreadable, refusing to overwrite it");
+}
+
+static void cancel_sandbox_spawn(PhoneRuntime *rt)
+{
+    if (rt->pending_finish) rt->pending_http_vehicle_id = VEHICLE_ID_NONE;
+    if (rt->spawn.finish_op && rt->spawn.phase != SPAWN_IDLE &&
+        rt->spawn.phase < SPAWN_WAIT_EXEC) rt->spawn.cancelled = true;
+    rt->pending_finish = rt->spawn.finish_op = 0;
+}
+
+static void reset_power_ui(PhoneRuntime *rt)
+{
+    memset(&rt->powers, 0, sizeof(rt->powers));
+    rt->local_powers = false;
+    rt->pending_vehicle_tag[0] = rt->spawn.tag_label[0] = 0;
+    rt->creators.pending = false;
+    cancel_sandbox_spawn(rt);
+    rt->garage_slot = 0;
+    rt->finish_pending = false;
+    rt->monitor_sandbox = false;
+}
+
+static size_t http_stream(void *ctx, const char *id, char *out, size_t cap)
+{
+    PhoneRuntime *rt = ctx;
+    if (*id && strcmp(id, "clear") && (rt->seq.phase != VSEQ_IDLE || rt->spawn.phase != SPAWN_IDLE ||
+        rt->max_stats.active || rt->pending_http_cheat_id || rt->pending_http_vehicle_id)) return 0;
+    if (!rt->stream.remote || !rt->attached || !rt->in_gameplay ||
+        rt->ui_conflict || rt->pause_map) return 0;
+    if (rt->stream_world_bound)
+        ps5_stream_world_sync(&rt->ps5_world, stream_want_scan(rt), true);
+    uint32_t stop = rt->ps5_world.clear_seq;
+    size_t n = stream_request(&rt->stream, id, monotonic_us() / 1000, stream_plane, rt, out, cap);
+    if (rt->stream_world_bound)
+        ps5_stream_world_flush_frame(&rt->ps5_world);
+    if (stop != rt->ps5_world.clear_seq) reset_power_ui(rt);
+    if (n && *id) {
+        rt->ui_force_push = true;
+        phone_app_mark_dirty(&rt->app);
+    }
+    return n;
+}
+
+static bool trigger_spawn_vehicle(void *ctx, int id, const char *tag)
+{
+    PhoneRuntime *rt = ctx;
+    if (!http_cmd(ctx, "vehicle", id)) return false;
+    if (tag && rt->nametags_enabled)
+        snprintf(rt->pending_vehicle_tag, sizeof(rt->pending_vehicle_tag), "%s",
+                 *tag ? tag : vehicle_by_id((uint16_t)id)->name);
+    return true;
+}
+
+static bool trigger_nametags(void *ctx, bool enabled)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_has_script ||
+        !ps5_stream_world_nametags(&rt->ps5_world, enabled)) return false;
+    rt->nametags_enabled = enabled;
+    if (!enabled) rt->pending_vehicle_tag[0] = rt->spawn.tag_label[0] = 0;
+    return true;
+}
+
+static bool trigger_paint_vehicle(void *ctx, uint32_t paint_hash)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_paint_vehicle(&rt->ps5_world, paint_hash);
+}
+
+static bool trigger_set_weather(void *ctx, uint32_t weather_hash, uint32_t duration_ms)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound &&
+           ps5_stream_world_set_weather_hash(&rt->ps5_world, weather_hash, duration_ms);
+}
+
+static bool trigger_despawn_vehicle(void *ctx)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_despawn_vehicle(&rt->ps5_world, 0u);
+}
+
+static bool trigger_hud_toast(void *ctx, const char *text, float duration_sec)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_hud_toast(&rt->ps5_world, text, duration_sec);
+}
+
+static bool trigger_hud_overlay_toggle(void *ctx, bool enabled)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_has_script ||
+        !ps5_stream_world_overlay_enabled(&rt->ps5_world, enabled)) return false;
+    rt->overlay_enabled = enabled;
+    return true;
+}
+
+static bool trigger_hud_overlay_show(void *ctx, const StreamOverlayBanner *banner)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->overlay_enabled && rt->stream_world_has_script &&
+           ps5_stream_world_hud_overlay(&rt->ps5_world, banner->text, banner->font_size,
+                                        banner->pos, banner->duration_sec);
+}
+
+static bool trigger_super_jump(void *ctx, float height_m, uint32_t duration_ms, bool instant)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound &&
+           ps5_stream_world_super_jump(&rt->ps5_world, height_m, duration_ms, instant);
+}
+
+static bool trigger_spawn_bodyguard(void *ctx, const char *donor_name)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_spawn_bodyguard(&rt->ps5_world, donor_name);
+}
+
+static bool trigger_despawn_bodyguards(void *ctx)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_despawn_bodyguards(&rt->ps5_world);
+}
+
+static bool trigger_set_wanted(void *ctx, int stars)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_bound) return false;
+    rt->powers.never_wanted = false;
+    return ps5_stream_world_set_wanted(&rt->ps5_world, stars);
+}
+
+static bool trigger_never_wanted(void *ctx, uint32_t duration_ms, bool permanent)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_bound) return false;
+    rt->powers.never_wanted = permanent || duration_ms > 0u;
+    return ps5_stream_world_never_wanted(&rt->ps5_world, duration_ms, permanent);
+}
+
+static bool trigger_set_time(void *ctx, int hour, int minute, int freeze_mode)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_bound) return false;
+    rt->powers.time_freeze = (freeze_mode == 1);
+    return ps5_stream_world_set_time(&rt->ps5_world, hour, minute, freeze_mode);
+}
+
+static bool trigger_no_ragdoll(void *ctx, uint32_t duration_ms, bool permanent)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_bound) return false;
+    rt->powers.no_ragdoll = permanent || duration_ms > 0u;
+    return ps5_stream_world_no_ragdoll(&rt->ps5_world, duration_ms, permanent);
+}
+
+static bool trigger_rainbow_car(void *ctx, uint32_t duration_ms, bool permanent)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_bound) return false;
+    rt->powers.rainbow_car = permanent || duration_ms > 0u;
+    return ps5_stream_world_rainbow_car(&rt->ps5_world, duration_ms, permanent);
+}
+
+static bool trigger_veh_impulse(void *ctx, bool upward, float value)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_vehicle_impulse(&rt->ps5_world, upward, value);
+}
+
+static bool trigger_launch_traffic(void *ctx, float vz)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_launch_traffic(&rt->ps5_world, vz);
+}
+
+static bool trigger_skydive(void *ctx, float height_m)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_skydive(&rt->ps5_world, height_m);
+}
+
+static bool trigger_tp_waypoint(void *ctx)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && ps5_stream_world_tp_waypoint(&rt->ps5_world);
+}
+
+static bool trigger_heal_player(void *ctx)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->in_gameplay || !rt->last_ped_handle) return false;
+    return rpc_push(&rt->rpc_q, GTA6_RVA_HEALTH_RESTORE, rt->last_ped_handle, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static bool trigger_creator(void *ctx, CreatorAction op, unsigned value, const char *text)
+{
+    PhoneRuntime *rt = ctx;
+    return rt && rt->stream_world_bound && rt->stream_world_has_script &&
+           creator_submit(&rt->creators, &rt->ps5_world, op, value, text, true);
+}
+
+static void phone_creator(PhoneRuntime *rt, CreatorAction op, unsigned value)
+{
+    if (op == CREATOR_ALLOW_PROPS || op == CREATOR_ALLOW_TP) {
+        if (!creator_gate(&rt->creators, &rt->ps5_world, &rt->stream, op, value != 0))
+            announce("Locked. Use Emergency Stop to cancel the pending request");
+    } else if (!creator_submit(&rt->creators, &rt->ps5_world, op, value, "Thanks for watching!", false))
+        announce("Busy, empty slot or unavailable");
+    else if (op == CREATOR_DELETE_BUILD || op == CREATOR_DELETE_POINT) announce("Slot deleted");
+    else if (op == CREATOR_CLEAR) announce("Clearing tracked props");
+}
+
+static bool trigger_power(void *ctx, StreamPower id, uint32_t ms, uint32_t value)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream_world_bound || !rt->stream_world_has_script) return false;
+    Ps5StreamWorld *w = &rt->ps5_world;
+    if (id == SP_SWAP_ANIMAL || id == SP_POSSESS_NEAREST || id == SP_RESTORE_PROTAGONIST)
+        return ps5_stream_avatar(w, &rt->stream, id, ms, value, monotonic_us() / 1000);
+    if (id == SP_SPAWN_GARAGE_CAR) {
+        const VehicleEntry *v = garage_vehicle(&rt->garage, value);
+        if (!rt->garage_ok || !v || rt->garage_slot || rt->spawn.settle_active ||
+            !http_cmd(rt, "vehicle", v->id)) return false;
+        rt->pending_car = rt->garage.cars[value - 1];
+        rt->pending_finish = GARAGE_APPLY;
+        return true;
+    }
+    if (id == SP_SYNC_CLOCK) {
+        time_t now = time(NULL);
+        struct tm local;
+        if (now == (time_t)-1 || !localtime_r(&now, &local)) return false;
+        value = (uint32_t)(local.tm_hour * 60 + local.tm_min);
+    }
+    if ((id == SP_NIGHT_VISION || id == SP_SCREEN_GRADING) && ms &&
+        (rt->direct_cf_applying || rt->direct_cf_preset ||
+         (rt->addons.vip.has_owntog_cf && rt->addons.vip.cf_preset))) return false;
+    if (!ps5_stream_world_power(w, id, ms, value)) return false;
+    if (id == SP_SYNC_CLOCK) {
+        rt->powers.time_freeze = false;
+        rt->direct_toggles_mask &= ~VTOG_FREEZE_TIME;
+    }
+    if (id == SP_FREE_CAM || id == SP_VEHICLE_GUN) {
+        rt->monitor_sandbox = true;
+        if (id == SP_VEHICLE_GUN) rt->launch_seen = w->snap.aim.launch_seq;
+    }
+    return true;
+}
+
+// Reconcile the switches after a timed effect ends without an explicit stop.
+static void poll_legacy_switches(PhoneRuntime *rt, PhonePageId page, uint64_t now)
+{
+    if (!rt->app.app_open || (page != PHONE_PAGE_POWERS_SELF && page != PHONE_PAGE_POWERS_VEH) ||
+        now - rt->last_legacy_poll_us < 250000) return;
+    rt->last_legacy_poll_us = now;
+    const StreamIpcBlock *b = &rt->ps5_world.snap;
+    if (!ps5_stream_refresh(&rt->ps5_world) || b->cmd_seq != b->cmd_ack) return;
+    PhonePowerState *p = &rt->powers;
+    bool wanted = b->never_wanted_deadline_us > b->script_us;
+    bool ragdoll = b->no_ragdoll_deadline_us > b->script_us;
+    bool rainbow = b->rainbow_deadline_us > b->script_us;
+    int tier = b->sjump_deadline_us > b->script_us ? p->super_jump_tier : 0;
+    if (p->never_wanted == wanted && p->no_ragdoll == ragdoll &&
+        p->rainbow_car == rainbow && p->super_jump_tier == tier) return;
+    p->never_wanted = wanted;
+    p->no_ragdoll = ragdoll;
+    p->rainbow_car = rainbow;
+    p->super_jump_tier = tier;
+    phone_app_mark_dirty(&rt->app);
+}
+
+// File access and vehicle streaming stay on the daemon thread. The script
+// thread only handles a specific vehicle and publishes a completed snapshot.
+static void poll_sandbox(PhoneRuntime *rt, uint64_t now)
+{
+    Ps5StreamWorld *w = &rt->ps5_world;
+    if ((!rt->monitor_sandbox && !rt->garage_slot && !rt->finish_pending) || !ps5_stream_refresh(w)) return;
+    const StreamIpcBlock *b = &w->snap;
+    if (rt->finish_pending && b->garage.ack == rt->garage_seq) {
+        if (!b->garage.ok) announce("Vehicle ready, customization unavailable");
+        rt->finish_pending = false;
+    }
+    if (rt->garage_slot && b->garage.ack == rt->garage_seq) {
+        unsigned slot = rt->garage_slot;
+        rt->garage_slot = 0;
+        Garage next = rt->garage;
+        if (b->garage.ok && garage_set(&next, slot, b->garage.car) && garage_save(&next, GARAGE_PATH)) {
+            rt->garage = next;
+            announce("Saved %s in slot %u", garage_vehicle(&next, slot)->name, slot);
+            phone_app_mark_dirty(&rt->app);
+        } else announce("Could not save slot %u", slot);
+    }
+    bool free_cam = b->powers[SP_FREE_CAM].deadline_us != 0;
+    if (free_cam != rt->powers.free_cam) {
+        rt->powers.free_cam = free_cam;
+        phone_app_mark_dirty(&rt->app);
+    }
+    bool firing = b->powers[SP_VEHICLE_GUN].deadline_us != 0;
+    if ((!firing || !b->aim.shots) &&
+        (rt->pending_finish == GARAGE_LAUNCH || rt->spawn.finish_op == GARAGE_LAUNCH))
+        cancel_sandbox_spawn(rt);
+    rt->monitor_sandbox = free_cam || firing ||
+        b->powers[SP_FREE_CAM].ack != b->requests[SP_FREE_CAM].seq ||
+        b->powers[SP_VEHICLE_GUN].ack != b->requests[SP_VEHICLE_GUN].seq;
+    if (rt->launch_seen != b->aim.launch_seq) {
+        rt->launch_seen = b->aim.launch_seq;
+        // Use the existing catalog and stream queue. Drop busy shots, never
+        // accumulate a backlog or launch the player's own vehicle.
+        const VehicleEntry *v = vehicle_by_id(5);
+        if (firing && b->aim.shots && !rt->garage_slot && !rt->spawn.settle_active && now >= rt->launch_after_us &&
+            v && v->hash == UINT64_C(0x2c2aed8cdc208c27) && http_cmd(rt, "vehicle", v->id)) {
+            rt->pending_finish = GARAGE_LAUNCH;
+            rt->pending_launch = rt->launch_seen;
+            rt->pending_car = (GarageCar){v->hash, 0, 0};
+            rt->launch_after_us = now + 4000000;
+        }
+    }
+}
+
+static size_t http_trigger_catalog(void *ctx, char *out, size_t cap)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->stream.remote || !rt->attached || !rt->in_gameplay ||
+        rt->ui_conflict || rt->pause_map) return 0;
+    return stream_trigger_catalog_json(&rt->stream, rt->stream_world_has_script, out, cap);
+}
+
+static size_t http_trigger(void *ctx, const char *json_body, char *out, size_t cap)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt->stream.remote || !rt->attached || !rt->in_gameplay ||
+        rt->ui_conflict || rt->pause_map) return 0;
+    if (rt->stream_world_bound)
+        ps5_stream_world_sync(&rt->ps5_world, stream_want_scan(rt), true);
+    StreamTriggerOps ops = {
+        .ctx = rt,
+        .spawn_vehicle = trigger_spawn_vehicle,
+        .nametags = trigger_nametags,
+        .paint_vehicle = trigger_paint_vehicle,
+        .set_weather = trigger_set_weather,
+        .despawn_vehicle = trigger_despawn_vehicle,
+        .hud_toast = trigger_hud_toast,
+        .hud_overlay_show = trigger_hud_overlay_show,
+        .hud_overlay_toggle = trigger_hud_overlay_toggle,
+        .super_jump = trigger_super_jump,
+        .spawn_bodyguard = trigger_spawn_bodyguard,
+        .despawn_bodyguards = trigger_despawn_bodyguards,
+        .set_wanted = trigger_set_wanted,
+        .never_wanted = trigger_never_wanted,
+        .set_time = trigger_set_time,
+        .no_ragdoll = trigger_no_ragdoll,
+        .rainbow_car = trigger_rainbow_car,
+        .vehicle_impulse = trigger_veh_impulse,
+        .launch_traffic = trigger_launch_traffic,
+        .skydive = trigger_skydive,
+        .tp_waypoint = trigger_tp_waypoint,
+        .heal_player = trigger_heal_player,
+        .creator = trigger_creator,
+        .power = trigger_power
+    };
+    uint32_t stop = rt->ps5_world.clear_seq;
+    size_t n = stream_trigger_dispatch(&rt->stream, &ops, monotonic_us() / 1000,
+                                       stream_plane, rt, json_body, out, cap);
+    if (stop != rt->ps5_world.clear_seq) reset_power_ui(rt);
+    if (rt->stream_world_bound)
+        ps5_stream_world_flush_frame(&rt->ps5_world);
+    if (n) {
+        rt->ui_force_push = true;
+        phone_app_mark_dirty(&rt->app);
+    }
+    return n;
+}
+
+#ifdef PHONE_DEBUG_HTTP
+// Use -1 for a permanent switch, zero for off and positive milliseconds while active.
+static int64_t remaining_ms(uint64_t end, uint64_t now)
+{
+    if (end == UINT64_MAX) return -1;
+    return end > now ? (int64_t)((end - now - 1) / 1000 + 1) : 0;
+}
+
+// Hardware bring-up diagnostics. "" dumps what the script hook last reported; "peek/<hex rva>/<len>" hex-dumps
+// up to 256 bytes of the game image at eboot_base + rva; "allow" turns on Allow stream and both module
+// switches. Compiled out of release builds.
+static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
+{
+    PhoneRuntime *rt = ctx;
+    if (!rt || !rt->sess || !rt->attached) return 0;
+    size_t n = 0;
+#define DBG(...) do { int w_ = snprintf(out + n, cap - n, __VA_ARGS__); \
+                      if (w_ < 0 || (size_t)w_ >= cap - n) return 0; n += (size_t)w_; } while (0)
+    if (!strcmp(query, "allow")) {
+        // Bring-up shortcut for the three in-game consent switches, so a reload does not need the phone.
+        bool ok = stream_set_remote(&rt->stream, true, monotonic_us() / 1000);
+        if (ok) rt->stream.allow_remote_props = rt->stream.allow_remote_teleports = true;
+        rt->ui_force_push = true;
+        phone_app_mark_dirty(&rt->app);
+        DBG("{\"allow\":%s}\n", ok ? "true" : "false");
+        return n;
+    }
+    if (!strncmp(query, "peekva/", 7)) {
+        char *end = NULL;
+        unsigned long long va = strtoull(query + 7, &end, 16);
+        unsigned long len = (end && *end == '/') ? strtoul(end + 1, NULL, 10) : 64;
+        uint8_t buf[512];
+        if (!len || len > sizeof(buf)) len = sizeof(buf);
+        bool ok = va >= 0x10000 && ps5_injector_read_mem(rt->sess, va, buf, len);
+        DBG("{\"va\":\"0x%llx\",\"len\":%lu,\"ok\":%s,\"hex\":\"", va, len, ok ? "true" : "false");
+        for (unsigned long i = 0; ok && i < len; ++i) DBG("%02x", buf[i]);
+        DBG("\"}\n");
+        return n;
+    }
+    if (!strncmp(query, "peek/", 5)) {
+        char *end = NULL;
+        unsigned long long rva = strtoull(query + 5, &end, 16);
+        unsigned long len = (end && *end == '/') ? strtoul(end + 1, NULL, 10) : 64;
+        uint8_t buf[256];
+        if (!len || len > sizeof(buf)) len = sizeof(buf);
+        bool ok = ps5_injector_read_mem(rt->sess, rt->sess->eboot_base + rva, buf, len);
+        DBG("{\"rva\":\"0x%llx\",\"len\":%lu,\"ok\":%s,\"hex\":\"", rva, len, ok ? "true" : "false");
+        for (unsigned long i = 0; ok && i < len; ++i) DBG("%02x", buf[i]);
+        DBG("\"}\n");
+        return n;
+    }
+    static StreamIpcBlock b;
+    for (unsigned attempt = 0; ; ++attempt) {
+        uint32_t seq;
+        if (attempt == 3 || !ps5_injector_read_stream_ipc(rt->sess, &b)) return 0;
+        if (!(b.banner.seq & 1u) && !(b.snap_seq & 1u) &&
+            ps5_injector_read_mem(rt->sess, rt->sess->stream_block_addr + offsetof(StreamIpcBlock, banner.seq),
+                                  &seq, sizeof(seq)) && seq == b.banner.seq) break;
+    }
+    uint32_t wcount = 0, wcur_hash = 0, wnext_hash = 0;
+    int32_t wcur = -1, wnext = -1;
+    uint64_t wtable = 0, base = rt->sess->eboot_base;
+    bool w1 = ps5_injector_read_mem(rt->sess, base + GTA6_RVA_WEATHER_TABLE_COUNT, &wcount, sizeof(wcount));
+    bool w2 = ps5_injector_read_mem(rt->sess, base + GTA6_RVA_WEATHER_TABLE_PTR, &wtable, sizeof(wtable));
+    bool w3 = ps5_injector_read_mem(rt->sess, base + GTA6_RVA_WEATHER_CUR_IDX, &wcur, sizeof(wcur));
+    bool w4 = ps5_injector_read_mem(rt->sess, base + GTA6_RVA_WEATHER_NEXT_IDX, &wnext, sizeof(wnext));
+    bool w5 = w2 && wtable >= 0x100000 && wcur >= 0 && wcur < 256 &&
+              ps5_injector_read_mem(rt->sess, wtable + (uint64_t)wcur * GTA6_WEATHER_ENTRY_STRIDE, &wcur_hash, 4);
+    bool w6 = w2 && wtable >= 0x100000 && wnext >= 0 && wnext < 256 &&
+              ps5_injector_read_mem(rt->sess, wtable + (uint64_t)wnext * GTA6_WEATHER_ENTRY_STRIDE, &wnext_hash, 4);
+    DBG("{\"ipc\":{\"magic\":\"0x%08x\",\"version\":%u,\"ready\":%u,\"ticks\":%u,\"script_us\":%llu},",
+        b.magic, b.version, b.ready, b.script_ticks, (unsigned long long)b.script_us);
+    static CaveUiBlock ui;
+    bool have_ui = ps5_injector_read_ui_telemetry(rt->sess, &ui);
+    DBG("\"hud_obj\":\"0x%llx\",\"hud_root_ok\":%u,\"hud_renders\":%u,\"hud_gen\":%u,\"hud_candidates\":%u,",
+        have_ui ? (unsigned long long)ui.hud_target_obj : 0ULL, have_ui ? ui.hud_root_ok : 0,
+        have_ui ? ui.hud_renders : 0, have_ui ? ui.hud_gen : 0, rt->hud.count);
+    DBG("\"nametags_enabled\":%s,\"overlay_enabled\":%s,\"banner\":{\"visible\":%s,"
+        "\"gen\":%u,\"pos\":%u,\"font_px\":%u,\"rem_ms\":%" PRId64 ",\"text\":\"",
+        b.nametags_enabled ? "true" : "false", b.overlay_enabled ? "true" : "false",
+        b.banner.visible && b.overlay_enabled && have_ui && ui.hud_root_ok && !rt->pause_map &&
+        b.in_gameplay && b.banner.deadline_us > b.script_us ? "true" : "false",
+        b.banner.gen, b.banner.pos, b.banner.font_px, remaining_ms(b.banner.deadline_us, b.script_us));
+    for (size_t i = 0; i < sizeof(b.banner.text) && b.banner.text[i]; ++i) {
+        unsigned char ch = (unsigned char)b.banner.text[i];
+        if (ch == '"' || ch == '\\') DBG("\\%c", ch);
+        else if (ch == '\n') DBG("\\n");
+        else if (ch < 0x20) DBG("\\u%04x", (unsigned)ch);
+        else DBG("%c", ch);
+    }
+    DBG("\"},\"legacy\":{\"sjump_ms\":%" PRId64 ",\"never_wanted_ms\":%" PRId64
+        ",\"no_ragdoll_ms\":%" PRId64 ",\"rainbow_ms\":%" PRId64 "},",
+        remaining_ms(b.sjump_deadline_us, b.script_us), remaining_ms(b.never_wanted_deadline_us, b.script_us),
+        remaining_ms(b.no_ragdoll_deadline_us, b.script_us), remaining_ms(b.rainbow_deadline_us, b.script_us));
+    DBG("\"weather_pinned\":%u,\"weather_deadline_us\":%llu,\"wp_active\":%u,\"wp_x\":%.2f,\"wp_y\":%.2f,"
+        "\"wp_map_active\":%u,\"wp_map_x\":%.2f,\"wp_map_y\":%.2f,\"nametags\":[",
+        b.weather_pinned, (unsigned long long)b.weather_deadline_us, b.wp_active, b.wp_x, b.wp_y,
+        b.wp_map_active, isfinite(b.wp_map_x) ? b.wp_map_x : 0, isfinite(b.wp_map_y) ? b.wp_map_y : 0);
+    bool tag_comma = false;
+    for (unsigned i = 0; i < STREAM_IPC_MAX_TAGS; ++i) {
+        const StreamNametagSlot *t = &b.tags[i];
+        if (!t->entity_type || (t->seq & 1)) continue;
+        DBG("%s{\"label\":\"%.*s\",\"visible\":%s,\"sx\":%.4f,\"sy\":%.4f,\"dist\":%.2f,\"type\":%u}",
+            tag_comma ? "," : "", TAG_LABEL_CAP - 1, t->label,
+            t->visible && have_ui && ui.hud_root_ok && b.nametags_enabled && !rt->pause_map ? "true" : "false",
+            isfinite(t->sx) ? t->sx : 0, isfinite(t->sy) ? t->sy : 0,
+            isfinite(t->dist) ? t->dist : 0, t->entity_type);
+        tag_comma = true;
+    }
+    DBG("],");
+    DBG("\"cmd\":{\"seq\":%u,\"ack\":%u,\"op\":%u,\"ok\":%u,\"arg0\":\"0x%llx\",\"arg1\":\"0x%llx\"},",
+        b.cmd_seq, b.cmd_ack, b.cmd_op, b.cmd_ok, (unsigned long long)b.cmd_arg0, (unsigned long long)b.cmd_arg1);
+    DBG("\"player\":{\"in_gameplay\":%u,\"ped\":\"0x%llx\",\"model\":\"0x%llx\",\"on_foot\":%u,\"dry\":%u,"
+        "\"pos\":[%.2f,%.2f,%.2f],\"fwd\":[%.2f,%.2f,%.2f],\"last_veh\":\"0x%llx\"},",
+        b.in_gameplay, (unsigned long long)b.player_ped_ptr, (unsigned long long)b.player_model,
+        b.player_on_foot, b.player_dry, (double)b.player_pos[0], (double)b.player_pos[1], (double)b.player_pos[2],
+        (double)b.player_fwd[0], (double)b.player_fwd[1], (double)b.player_fwd[2],
+        (unsigned long long)b.last_veh_ptr);
+    DBG("\"weather\":{\"reads\":\"%d%d%d%d%d%d\",\"count\":%u,\"table\":\"0x%llx\",\"cur\":%d,\"next\":%d,"
+        "\"cur_hash\":\"0x%08x\",\"next_hash\":\"0x%08x\",\"pinned\":%u},",
+        w1, w2, w3, w4, w5, w6, wcount, (unsigned long long)wtable, wcur, wnext, wcur_hash, wnext_hash,
+        b.weather_pinned);
+    DBG("\"dog\":{\"state\":%u,\"loaded\":%u,\"swapped\":%u,\"orig_alive\":%u,\"model\":\"0x%llx\",\"idx\":%u,"
+        "\"orig_model\":\"0x%llx\"},",
+        b.dog_state, b.dog_loaded, b.dog_swapped, b.orig_alive, (unsigned long long)b.dog_model_hash,
+        b.dog_model_idx, (unsigned long long)b.orig_model_hash);
+    DBG("\"animal\":{\"idx\":%u,\"count\":%u,\"requested\":%u},\"outfit\":{\"model\":\"0x%llx\",\"last\":%u},",
+        b.animal_model_idx, b.animal_count, b.animal_requested, (unsigned long long)b.outfit_model, b.last_outfit);
+    DBG("\"guards\":%u,\"motion\":{\"seq\":%u,\"ttl\":%u,\"count\":%u},\"light\":{\"seq\":%u,\"ttl\":%u,\"count\":%u},",
+        b.guard_count, b.motion_seq, b.motion_ttl, b.motion_count, b.light_seq, b.light_ttl, b.light_count);
+    DBG("\"vehs\":{\"want_scan\":%u,\"count\":%u,\"list\":[", b.want_scan, b.veh_count);
+    for (uint32_t i = 0; i < b.veh_count && i < 8 && i < STREAM_IPC_MAX_VEHS; ++i) {
+        const StreamVehSnap *v = &b.vehs[i];
+        DBG("%s{\"pos\":[%.1f,%.1f,%.1f],\"speed\":%.1f,\"grounded\":%u,\"player\":%u,\"last\":%u,\"prot\":%u,\"pass\":%u}",
+            i ? "," : "", (double)v->pos[0], (double)v->pos[1], (double)v->pos[2], (double)v->speed,
+            v->grounded, v->occupied_by_player, v->last_vehicle, v->protected_vehicle, v->passengers);
+    }
+    DBG("]},\"powers\":[");
+    bool comma = false;
+    for (int i = 0; i < SP_COUNT; ++i) {
+        const PowerRequest *q = &b.requests[i];
+        const PowerState *p = &b.powers[i];
+        if (!q->seq && !p->ack) continue;
+        DBG("%s{\"id\":\"%s\",\"seq\":%u,\"ack\":%u,\"value\":%u,\"applied\":%u,\"saved\":%u,\"active\":%s}",
+            comma ? "," : "", stream_power_specs[i].id, q->seq, p->ack, p->value, p->applied, p->saved,
+            p->deadline_us ? "true" : "false");
+        comma = true;
+    }
+    DBG("],\"props\":{\"op\":%u,\"value\":%u,\"seq\":%u,\"ack\":%u,\"ok\":%u,\"count\":%u,\"phase\":%u,"
+        "\"result\":{\"handle\":%u,\"id\":%u,\"ready\":%u}},",
+        b.props.op, b.props.value, b.props.seq, b.props.ack, b.props.ok, b.props.count, b.props.phase,
+        b.props.result.handle, b.props.result.id, b.props.result.ready);
+    DBG("\"visit\":{\"op\":%u,\"value\":%u,\"seq\":%u,\"ack\":%u,\"ok\":%u},", b.visit.op, b.visit.value,
+        b.visit.seq, b.visit.ack, b.visit.ok);
+    DBG("\"alert\":{\"op\":%u,\"value\":%u,\"seq\":%u,\"ack\":%u,\"ok\":%u},", b.alert.op, b.alert.value,
+        b.alert.seq, b.alert.ack, b.alert.ok);
+    DBG("\"garage\":{\"op\":%u,\"seq\":%u,\"ack\":%u,\"ok\":%u},\"clear\":{\"seq\":%u,\"ack\":%u},",
+        b.garage.op, b.garage.seq, b.garage.ack, b.garage.ok, b.clear_seq, b.clear_ack);
+    DBG("\"why\":{\"tick\":\"0x%x\",\"props\":\"0x%x\",\"visit\":\"0x%x\",\"model\":\"0x%x\",\"outfit\":\"0x%x\","
+        "\"paint\":\"0x%x\",\"despawn\":\"0x%x\",\"aux0\":\"0x%x\",\"aux1\":\"0x%x\",\"guid\":[\"0x%llx\",\"0x%llx\"]}}\n",
+        b.dbg[DBG_TICK], b.dbg[DBG_PROPS], b.dbg[DBG_VISIT], b.dbg[DBG_MODEL], b.dbg[DBG_OUTFIT],
+        b.dbg[DBG_PAINT], b.dbg[DBG_DESPAWN], b.dbg[DBG_AUX0], b.dbg[DBG_AUX1],
+        (unsigned long long)b.player_guid[0], (unsigned long long)b.player_guid[1]);
+#undef DBG
+    return n;
+}
+#endif
+
+static void stream_disable(PhoneRuntime *rt)
+{
+    if (rt->stream.remote || rt->local_powers || (rt->stream.active && rt->stream.phase != FX_RESTORING)) {
+        uint64_t now = monotonic_us() / 1000;
+        stream_set_remote(&rt->stream, false, now);
+        if (!stream_available(&rt->stream, FX_CLEAR) ||
+            stream_run(&rt->stream, FX_CLEAR, now, stream_plane, rt) || !rt->stream_world_has_script)
+            reset_power_ui(rt);
+        else rt->local_powers = true; // retry a failed Stop write
+        if (rt->stream_world_bound) ps5_stream_world_flush_frame(&rt->ps5_world);
+    }
 }
 
 static bool poll_flying_cars_addon(PhoneRuntime *rt)
@@ -685,10 +1372,10 @@ static PhoneAppInput build_phone_input(const PhoneRuntime *rt,
     memset(&pin, 0, sizeof(pin));
     pin.phone_open = (rt->phone_obj != 0u);
     pin.on_home_screen = on_home;
-    int32_t base_c0 = (rt->home_child0_count > 23) ? rt->home_child0_count : rt->last_child0_children;
-    pin.stock_app_count = (base_c0 > 23 && base_c0 <= 39) ? (base_c0 - 23) : 13;
-    pin.native_selected_app = rt->last_native_selected;
-    memcpy(pin.hijack_box, rt->hijack_box, sizeof(pin.hijack_box));
+    pin.pause_map = rt->pause_map;
+    pin.stock_app_count = rt->home.app_count;
+    pin.native_selected_app = rt->home.selected;
+    memcpy(pin.hijack_box, rt->home.box, sizeof(pin.hijack_box));
     pin.buttons = buttons;
     pin.now_us = now_us;
     pin.busy_cheat_id = rt->max_stats.active ? PHONE_FEEDBACK_ID_MAX_STATS : rt->seq.active_id;
@@ -703,6 +1390,23 @@ static PhoneAppInput build_phone_input(const PhoneRuntime *rt,
     pin.direct_cf_preset = rt->direct_cf_preset;
     pin.direct_cf_strength = rt->direct_cf_strength;
     pin.addons = rt->addons;
+    pin.stream = rt->stream;
+    pin.nametags_enabled = rt->nametags_enabled;
+    pin.overlay_enabled = rt->overlay_enabled;
+    pin.powers = rt->powers;
+    for (unsigned i = 0; i < PROP_SLOTS; ++i)
+        pin.powers.build_counts[i] = (uint8_t)rt->creators.builds.slots[i].count;
+    memcpy(pin.powers.location_used, rt->creators.locations.used, sizeof(pin.powers.location_used));
+    if (phone_app_current_page(&rt->app) == PHONE_PAGE_POWERS_GARAGE) {
+        for (unsigned i = 0; i < GARAGE_SLOTS; ++i) {
+            const VehicleEntry *v = garage_vehicle(&rt->garage, i + 1);
+            pin.powers.garage_ids[i] = v ? v->id : 0;
+        }
+    }
+    pin.powers.available = rt->stream_world_bound && rt->stream_world_has_script;
+    uint64_t ms = monotonic_us() / 1000;
+    if (rt->stream.next_plane_ms > ms)
+        pin.plane_wait = (unsigned)((rt->stream.next_plane_ms - ms + 999) / 1000);
     return pin;
 }
 
@@ -734,15 +1438,16 @@ int main(void)
 
     PhoneRuntime rt;
     memset(&rt, 0, sizeof(rt));
+    rt.overlay_enabled = rt.nametags_enabled = true;
     phone_app_init(&rt.app);
+    load_creator_files(&rt);
     vanilla_seq_init(&rt.seq);
     addons_init(&rt.addons);
     rt.direct_cf_strength = 10;
     for (int i = 0; i < DIRECT_CF_COUNT; ++i)
         rt.direct_cf_idx[i] = -1;
     rt.last_child0_children = -1;
-    rt.last_native_selected = -1;
-    rt.home_child_idx = -1;
+    phone_home_reset(&rt.home);
 
     PhoneHttp http = PHONE_HTTP_CLOSED;
     http.log_ring = g_log_buf;
@@ -752,6 +1457,12 @@ int main(void)
     http.stats_cb = http_stats;
     http.max_stats_cb = http_max_stats;
     http.cmd_cb = http_cmd;
+    http.stream_cb = http_stream;
+    http.trigger_cb = http_trigger;
+    http.trigger_catalog_cb = http_trigger_catalog;
+#ifdef PHONE_DEBUG_HTTP
+    http.debug_cb = http_debug;
+#endif
     http.ctx = &rt;
     if (phone_http_open(&http, 0, PHONE_HTTP_PORT))
         plog("HTTP server listening on port %d", PHONE_HTTP_PORT);
@@ -760,17 +1471,23 @@ int main(void)
 
     bool notified_waiting = false;
     pid_t failed_pid = -1;
+    Ps5GameSession sess = {0};
     while (!g_stop && !http.shutdown_requested) {
-        Ps5GameSession sess;
-        if (!ps5_injector_find_and_attach(&sess)) {
-            if (sess.pid > 0 && sess.pid != failed_pid) {
+        // Never try to take a competing UI back during this game session,
+        // including the interval when the other menu is shutting down.
+        bool on_standby = rt.ui_conflict && ps5_injector_process_alive(&sess);
+        if (on_standby || !ps5_injector_find_and_attach(&sess)) {
+            bool conflict = sess.ui_owner == PHONE_UI_OTHER;
+            if (sess.pid > 0 && (sess.pid != failed_pid || conflict != rt.ui_conflict)) {
                 failed_pid = sess.pid;
                 plog("Attach deferred for pid=%d: %s", sess.pid, sess.last_error);
             }
-            if (!notified_waiting) {
-                announce("Ready. Launch GTA VI story mode.");
+            if (!notified_waiting || conflict != rt.ui_conflict) {
+                announce(conflict ? "Another menu owns the game UI. Phone Menu is on standby."
+                                  : "Ready. Launch GTA VI story mode.");
                 notified_waiting = true;
             }
+            rt.ui_conflict = conflict;
             for (int i = 0; i < 40 && !g_stop && !http.shutdown_requested; ++i) {
                 http.log_ring = g_log_buf;
                 http.log_ring_len = g_log_len;
@@ -784,21 +1501,24 @@ int main(void)
         notified_waiting = false;
         rt.sess = &sess;
         rt.attached = true;
+        rt.ui_conflict = false;
         rt.ui_block_addr = 0u;
         rt.phone_obj = 0u;
         rt.phone_movie = 0u;
         rt.phone_gen = 0u;
+        memset(&rt.hud, 0, sizeof(rt.hud));
+        rt.hud_seq = 0;
+        rt.overlay_enabled = rt.nametags_enabled = true;
         rt.render_seq = 0u;
         rt.ui_force_push = false;
         rt.last_child0_children = -1;
-        rt.home_child0_count = -1;
-        rt.last_native_selected = -1;
-        rt.home_child_idx = -1;
+        phone_home_reset(&rt.home);
         rt.cheat_unlock_enabled = false;
         memset(&rt.unlock_cache, 0, sizeof(rt.unlock_cache));
-        memset(rt.hijack_box, 0, sizeof(rt.hijack_box));
         rt.pending_http_cheat_id = VCHEAT_ID_NONE;
         rt.pending_http_vehicle_id = VEHICLE_ID_NONE;
+        reset_power_ui(&rt);
+        rt.launch_seen = 0;
         rt.completed_cheat_id = VCHEAT_ID_NONE;
         rt.completed_vehicle_id = VEHICLE_ID_NONE;
         rt.save_guard_burst_until_us = 0u;
@@ -814,6 +1534,11 @@ int main(void)
             rt.direct_cf_idx[i] = -1;
         vanilla_seq_cancel(&rt.seq);
         phone_app_set_open(&rt.app, false);
+        rt.stream_world_bound = false;
+        rt.stream_world_has_script = false;
+        stream_bind(&rt.stream, NULL);
+        // Bind RW-only Flood immediately; upgrades to full 5-effect suite once StreamIpcBlock is ready.
+        stream_bind_live_world(&rt, false);
 
         // Initial optional add-on discovery (non-blocking, zero requirement).
         poll_flying_cars_addon(&rt);
@@ -839,6 +1564,9 @@ int main(void)
         uint32_t last_frame_seq = 0;
         uint32_t cmd_seq = 0;
         uint32_t phone_poll_div = 0u;
+        bool lost_ui = false;
+        bool retry_phone = false;
+        bool retry_hud = false;
         PhoneShared shared;
         memset(&shared, 0, sizeof(shared));
         CaveUiBlock ui_tel;
@@ -848,8 +1576,17 @@ int main(void)
         CaveUiSlot ui_slots[CAVE_UI_MAX_SLOTS];
 
         while (!g_stop && !http.shutdown_requested && ps5_injector_process_alive(&sess)) {
-            if (!ps5_injector_read_shared(&sess, &shared)) {
+            // A transient read failure is not evidence that another menu
+            // took over. Pause processing until ownership can be confirmed.
+            sess.ui_owner = ps5_injector_ui_owner(&sess);
+            if (sess.ui_owner == PHONE_UI_OTHER || sess.ui_owner == PHONE_UI_STOCK) {
+                lost_ui = true;
+                snprintf(sess.last_error, sizeof(sess.last_error), "Phone Menu lost the game UI.");
+                break;
+            }
+            if (sess.ui_owner == PHONE_UI_UNKNOWN || !ps5_injector_read_shared(&sess, &shared)) {
                 rt.in_gameplay = false;
+                stream_disable(&rt);
                 max_stats_poll(&rt);
                 http.log_ring_len = g_log_len;
                 phone_http_tick(&http);
@@ -866,31 +1603,70 @@ int main(void)
                         rt.ui_force_push = true;
                 }
             }
+            if (!sess.stream_block_addr && shared.stream_block_addr >= UINT64_C(0x100000)) {
+                if (ps5_injector_init_stream_block(&sess, shared.stream_block_addr) &&
+                    sess.script_hook_installed) {
+                    stream_bind_live_world(&rt, true);
+                }
+            } else if (sess.stream_block_addr && sess.script_hook_installed &&
+                       !rt.stream_world_has_script && !rt.stream.active && !rt.stream.remote) {
+                stream_bind_live_world(&rt, true);
+            }
 
-            // Poll active Scaleform movies (~20 Hz) to detect smartphone (,1379793,).
-            if (sess.ui_block_addr && (phone_poll_div++ % 12u) == 0u) {
+            // Confirm a missing movie once before tearing down the phone. Skip
+            // the stale UI entirely between probes, even when Cheats was open.
+            if (sess.ui_block_addr && (retry_phone || (phone_poll_div++ % 12u) == 0u)) {
                 uint64_t pobj = 0u, pmov = 0u;
-                ps5_injector_find_phone_movie(&sess, &pobj, &pmov);
+                HudCandidates hud;
+                bool complete = ps5_injector_find_movies(&sess, &pobj, &pmov, &hud);
+                bool found = pobj != 0;
+                bool pause_map = hud.hud_pause_hide != 0;
+                // The initial block is empty. Do not start its sequence during
+                // boot. Once published, keep pause and unload updates flowing.
+                if (complete && (shared.in_gameplay || rt.hud.count || rt.hud_seq) &&
+                    (retry_hud || !rt.hud_seq || memcmp(&hud, &rt.hud, sizeof(hud)))) {
+                    retry_hud = !ps5_injector_publish_hud(&sess, &hud, rt.hud_seq + 2);
+                    if (!retry_hud) {
+                        rt.hud = hud;
+                        rt.hud_seq += 2;
+                    }
+                }
+                if (rt.phone_obj && !found && !retry_phone) {
+                    retry_phone = true;
+                    sleep_ms(4u);
+                    continue;
+                }
+                if (retry_phone && found && pobj == rt.phone_obj && pmov == rt.phone_movie) {
+                    ++rt.movie_recoveries;
+                    rt.ui_force_push = true;
+                }
+                retry_phone = false;
+                if (rt.pause_map != pause_map) {
+                    if (!pause_map && pobj == rt.phone_obj && pmov == rt.phone_movie)
+                        ++rt.map_returns;
+                    rt.pause_map = pause_map;
+                    rt.ui_force_push = true;
+                }
                 if (pobj != rt.phone_obj || pmov != rt.phone_movie) {
-                    if (pobj != 0u) {
-                        rt.phone_obj = pobj;
-                        rt.phone_movie = pmov;
-                        rt.phone_gen++;
-                        rt.home_child0_count = -1;
-                        rt.last_native_selected = -1;
-                        rt.ui_force_push = true;
-                        plog("In-game phone OPENED (obj=0x%llx gen=%u)",
-                             (unsigned long long)pobj, rt.phone_gen);
-                    } else if (rt.phone_obj != 0u) {
-                        plog("In-game phone CLOSED");
-                        rt.phone_obj = 0u;
-                        rt.phone_movie = 0u;
-                        rt.last_child0_children = -1;
-                        rt.home_child0_count = -1;
-                        rt.last_native_selected = -1;
-                        rt.home_child_idx = -1;
-                        memset(rt.hijack_box, 0, sizeof(rt.hijack_box));
+                    if (rt.phone_obj) {
+                        plog("In-game phone CLOSED (apps=%d, selected=%d, children=%d, vehicle=%u)",
+                             rt.home.app_count, rt.home.selected, rt.last_child0_children,
+                             (unsigned)shared.veh_valid);
                         vanilla_seq_cancel(&rt.seq);
+                        // A replacement movie can arrive without a closed frame.
+                        PhoneAppInput closed = {.buttons = shared.pad.buttons, .now_us = shared.now_us};
+                        (void)phone_app_step(&rt.app, &closed);
+                    }
+                    phone_home_reset(&rt.home);
+                    rt.last_child0_children = -1;
+                    rt.phone_obj = pobj;
+                    rt.phone_movie = pmov;
+                    if (pobj) {
+                        ++rt.phone_gen;
+                        rt.ui_force_push = true;
+                        plog("In-game phone OPENED (obj=0x%llx gen=%u vehicle=%u)",
+                             (unsigned long long)pobj, rt.phone_gen, (unsigned)shared.veh_valid);
+                    } else {
                         ps5_injector_write_phone_ui(&sess, 0u, rt.phone_gen, -1, false,
                                                     NULL, 0u, NULL, 0u, NULL, 0u, ++rt.render_seq);
                     }
@@ -900,6 +1676,41 @@ int main(void)
             // Periodic optional add-on refresh (every ~1.5s idle, ~250ms on Flying Cars pages).
             uint64_t mono_us = monotonic_us();
             PhonePageId cur_p = phone_app_current_page(&rt.app);
+            if (rt.stream_world_bound)
+                ps5_stream_world_sync(&rt.ps5_world, stream_want_scan(&rt), rt.in_gameplay && !rt.pause_map);
+            if (rt.stream_world_has_script) {
+                poll_legacy_switches(&rt, cur_p, mono_us);
+                poll_sandbox(&rt, mono_us);
+                const char *result = creator_poll(&rt.creators, &rt.ps5_world);
+                if (result) {
+                    announce("%s", result);
+                    phone_app_mark_dirty(&rt.app);
+                    rt.ui_force_push = true;
+                }
+                uint32_t mask = rt.direct_toggles_mask;
+                ps5_stream_world_keep_flags(&rt.ps5_world,
+                    ((mask & VTOG_VEH_GOD) ? KEEP_VEH_GOD : 0) |
+                    ((mask & VTOG_GOD_MODE) ? KEEP_PED_GOD : 0) |
+                    ((mask & (VTOG_NO_FALL | VTOG_GOD_MODE)) ? KEEP_NO_FALL : 0));
+            }
+            if (!rt.in_gameplay || (rt.pause_map && rt.stream.active)) {
+                stream_disable(&rt);
+            } else if (rt.stream.active ||
+                       (rt.app.app_open && cur_p == PHONE_PAGE_STREAM)) {
+                if (cur_p == PHONE_PAGE_STREAM && rt.stream.next_plane_ms &&
+                    rt.plane_hint_second != mono_us / 1000000) {
+                    rt.plane_hint_second = mono_us / 1000000;
+                    phone_app_mark_dirty(&rt.app);
+                    if (mono_us / 1000 >= rt.stream.next_plane_ms) rt.stream.next_plane_ms = 0;
+                }
+                StreamPhase phase = rt.stream.phase;
+                unsigned seconds = rt.stream.seconds;
+                stream_tick(&rt.stream, mono_us / 1000);
+                if (rt.stream_world_bound)
+                    ps5_stream_world_flush_frame(&rt.ps5_world);
+                if (phase != rt.stream.phase || seconds != rt.stream.seconds)
+                    phone_app_mark_dirty(&rt.app);
+            }
             uint64_t fly_iv = (rt.app.app_open &&
                                (cur_p == PHONE_PAGE_FLYING_HUB || cur_p == PHONE_PAGE_FLY_CONTROLS ||
                                 cur_p == PHONE_PAGE_FLY_TUNING || cur_p == PHONE_PAGE_FLY_PRESETS))
@@ -935,54 +1746,27 @@ int main(void)
 
                 bool have_ui_tel = sess.ui_block_addr && ps5_injector_read_ui_telemetry(&sess, &ui_tel);
                 if (have_ui_tel) {
-                    int32_t prev_c0 = rt.last_child0_children;
                     rt.last_root_ok = ui_tel.root_ok;
                     rt.last_created = ui_tel.created_count;
                     rt.last_render_count = ui_tel.render_count;
                     rt.last_acq_calls = ui_tel.acq_calls;
-                    bool bound_now = (rt.phone_obj != 0u &&
-                                      ui_tel.bound_obj == rt.phone_obj &&
-                                      ui_tel.bound_gen == rt.phone_gen &&
-                                      ui_tel.root_ok != 0u);
-                    if (bound_now) {
-                        int32_t c0_cnt = -1;
-                        int sel_app = -1;
-                        int h_idx = -1;
-                        float hbox[4] = {0};
-                        if (ps5_injector_read_phone_home_state(&sess, &c0_cnt, &sel_app, &h_idx,
-                                                               PHONE_HIJACK_APP_IDX, hbox)) {
-                            rt.last_child0_children = c0_cnt;
-                            rt.last_native_selected = sel_app;
-                            if (h_idx >= 0) rt.home_child_idx = h_idx;
-                            if (hbox[2] > hbox[0] + 20.0f) {
-                                if (fabsf(hbox[0] - rt.hijack_box[0]) > 0.5f ||
-                                    fabsf(hbox[2] - rt.hijack_box[2]) > 0.5f) {
-                                    memcpy(rt.hijack_box, hbox, sizeof(hbox));
-                                    rt.ui_force_push = true;
-                                }
-                            }
-                        } else {
-                            rt.last_child0_children = -1;
-                            rt.last_native_selected = -1;
-                        }
-                    } else {
-                        rt.last_child0_children = -1;
-                        rt.last_native_selected = -1;
-                    }
-                    if (rt.phone_obj != 0u && rt.last_child0_children != prev_c0)
+                }
+                bool bound_now = have_ui_tel && rt.phone_obj && ui_tel.root_ok &&
+                                 ui_tel.bound_obj == rt.phone_obj && ui_tel.bound_gen == rt.phone_gen;
+                PhoneHomeSample sample;
+                bool have_grid = bound_now && ps5_injector_read_phone_home_state(&sess, &sample);
+                rt.last_child0_children = have_grid ? sample.child_count : -1;
+                PhoneHome previous = rt.home;
+                bool on_home = phone_home_update(&rt.home, have_grid ? &sample : NULL, shared.now_us);
+                if (on_home && rt.home.valid_until_us == previous.valid_until_us)
+                    ++rt.home_gaps;
+                if (on_home && previous.app_count && previous.app_count != rt.home.app_count)
+                    ++rt.home_changes;
+                if (previous.app_count != rt.home.app_count || previous.home_index != rt.home.home_index)
+                    rt.ui_force_push = true;
+                for (int k = 0; k < 4; ++k)
+                    if (fabsf(rt.home.box[k] - previous.box[k]) > 0.5f)
                         rt.ui_force_push = true;
-                }
-
-                bool on_home = false;
-                if (rt.phone_obj != 0u) {
-                    int32_t cur_c0 = rt.last_child0_children;
-                    if (cur_c0 >= 24 && cur_c0 <= 39) {
-                        if (rt.home_child0_count < 0 && rt.last_native_selected >= 0)
-                            rt.home_child0_count = cur_c0;
-                        if (rt.home_child0_count > 0)
-                            on_home = (cur_c0 == rt.home_child0_count);
-                    }
-                }
 
                 uint16_t done_cheat = rt.completed_cheat_id;
                 uint16_t done_veh = rt.completed_vehicle_id;
@@ -992,8 +1776,147 @@ int main(void)
                 PhoneAppInput pin = build_phone_input(&rt, on_home, shared.pad.buttons,
                                                       shared.now_us, done_cheat, done_veh);
                 PhoneAppOutput pout = phone_app_step(&rt.app, &pin);
+                if ((pout.actions & PHONE_ACT_STREAM_SWITCH) && rt.in_gameplay) {
+                    bool ok = stream_set_remote(&rt.stream, pout.allow_stream, mono_us / 1000);
+                    announce(!ok ? "Wait for effect recovery." :
+                             pout.allow_stream ? "Stream controls on" : "Stream controls off");
+                    rt.ui_force_push = true;
+                    phone_app_mark_dirty(&rt.app);
+                }
+                if ((pout.actions & PHONE_ACT_NAMETAGS) && rt.in_gameplay) {
+                    if (!trigger_nametags(&rt, pout.nametags_enabled)) announce("Tags unavailable");
+                    rt.ui_force_push = true;
+                    phone_app_mark_dirty(&rt.app);
+                }
+                if ((pout.actions & PHONE_ACT_OVERLAY) && rt.in_gameplay) {
+                    if (!trigger_hud_overlay_toggle(&rt, pout.overlay_enabled)) announce("Overlay unavailable");
+                    rt.ui_force_push = true;
+                    phone_app_mark_dirty(&rt.app);
+                }
+                rt.last_ped_handle = shared.ped_handle;
+                if ((pout.actions & PHONE_ACT_POWER_CMD) && rt.in_gameplay &&
+                    rt.stream_world_bound && rt.stream_world_has_script) {
+                    static const float sj_heights[4] = { 0.0f, 6.0f, 12.0f, 20.0f };
+                    static const uint32_t w_hashes[6] = {
+                        GTA6_WEATHER_SUNNY_HASH, GTA6_WEATHER_CLEAR_HASH,
+                        GTA6_WEATHER_RAIN_HASH, GTA6_WEATHER_THUNDER_HASH,
+                        GTA6_WEATHER_HURRICANE_HASH, GTA6_WEATHER_FOG_HASH
+                    };
+                    static const int t_hours[4] = { 6, 12, 19, 0 };
+                    ps5_stream_world_sync(&rt.ps5_world, false, !rt.pause_map);
+                    rt.local_powers = true;
+                    switch (pout.power_cmd) {
+                    case POWER_CMD_TOAST:
+                        (void)trigger_hud_toast(&rt, "Thanks for watching!", 4.0f);
+                        break;
+                    case POWER_CMD_CREATOR:
+                        phone_creator(&rt, pout.creator_cmd, (unsigned)pout.power_val);
+                        break;
+                    case POWER_CMD_SAVE_GARAGE:
+                        if (!rt.garage_ok || rt.garage_slot || rt.finish_pending || rt.spawn.finish_op ||
+                            rt.pending_finish || !shared.veh_valid ||
+                            pout.power_val < 1 || pout.power_val > GARAGE_SLOTS ||
+                            !ps5_stream_garage(&rt.ps5_world, GARAGE_CAPTURE, shared.veh_ptr,
+                                               shared.veh_handle, (GarageCar){0}, 0)) {
+                            announce("Garage unavailable or no current car");
+                        } else {
+                            rt.garage_slot = (unsigned)pout.power_val;
+                            rt.garage_seq = rt.ps5_world.snap.garage.seq;
+                        }
+                        break;
+                    case POWER_CMD_STREAM: {
+                        if ((unsigned)pout.power_id >= SP_COUNT) break;
+                        const StreamPowerSpec *spec = &stream_power_specs[pout.power_id];
+                        uint32_t value = (uint32_t)pout.power_val;
+                        if (pout.power_id == SP_SLOW_MOTION) {
+                            float scale = (float)pout.power_val / 100.0f;
+                            memcpy(&value, &scale, sizeof(value));
+                        }
+                        uint32_t ms = pout.power_id == SP_FREE_CAM && rt.powers.free_cam ? 0 : spec->duration_ms;
+                        bool ok = trigger_power(&rt, pout.power_id, ms, value);
+                        announce("%s: %s", spec->label, ok ? "Queued" : "Busy or unavailable");
+                        break;
+                    }
+                    case POWER_CMD_SUPER_JUMP: {
+                        int tier = pout.power_val & 3;
+                        if (trigger_super_jump(&rt, sj_heights[tier], tier ? 60000u : 0u, false))
+                            rt.powers.super_jump_tier = tier;
+                        break;
+                    }
+                    case POWER_CMD_NEVER_WANTED:
+                        (void)trigger_never_wanted(&rt, 0u, pout.power_val != 0);
+                        break;
+                    case POWER_CMD_WANTED_STARS:
+                        (void)trigger_set_wanted(&rt, pout.power_val);
+                        break;
+                    case POWER_CMD_NO_RAGDOLL:
+                        (void)trigger_no_ragdoll(&rt, 0u, pout.power_val != 0);
+                        break;
+                    case POWER_CMD_HEAL:
+                        (void)trigger_heal_player(&rt);
+                        break;
+                    case POWER_CMD_RANDOM_PAINT:
+                        (void)trigger_paint_vehicle(&rt, 0u);
+                        break;
+                    case POWER_CMD_RAINBOW_CAR:
+                        (void)trigger_rainbow_car(&rt, 0u, pout.power_val != 0);
+                        break;
+                    case POWER_CMD_VEH_BOOST:
+                        (void)trigger_veh_impulse(&rt, false, 45.0f);
+                        break;
+                    case POWER_CMD_VEH_HOP:
+                        (void)trigger_veh_impulse(&rt, true, 10.0f);
+                        break;
+                    case POWER_CMD_DESPAWN_VEH:
+                        (void)trigger_despawn_vehicle(&rt);
+                        break;
+                    case POWER_CMD_WEATHER:
+                        rt.powers.weather_idx = pout.power_val % 6;
+                        (void)trigger_set_weather(&rt, w_hashes[rt.powers.weather_idx], 0);
+                        break;
+                    case POWER_CMD_TIME:
+                        rt.powers.time_idx = pout.power_val & 3;
+                        (void)trigger_set_time(&rt, t_hours[rt.powers.time_idx], 0, rt.powers.time_freeze ? 1 : 0);
+                        break;
+                    case POWER_CMD_FREEZE_TIME:
+                        (void)trigger_set_time(&rt, t_hours[rt.powers.time_idx & 3], 0, pout.power_val ? 1 : 2);
+                        break;
+                    case POWER_CMD_TP_WAYPOINT:
+                        (void)trigger_tp_waypoint(&rt);
+                        break;
+                    case POWER_CMD_SKYDIVE:
+                        (void)trigger_skydive(&rt, 200.0f);
+                        break;
+                    case POWER_CMD_LAUNCH_TRAFFIC:
+                        (void)trigger_launch_traffic(&rt, 22.0f);
+                        break;
+                    case POWER_CMD_SPAWN_GUARD:
+                        (void)trigger_spawn_bodyguard(&rt, "");
+                        break;
+                    case POWER_CMD_DESPAWN_GUARDS:
+                        (void)trigger_despawn_bodyguards(&rt);
+                        break;
+                    default:
+                        break;
+                    }
+                    rt.ui_force_push = true;
+                    phone_app_mark_dirty(&rt.app);
+                }
 
-                if (rt.phone_obj != 0u && rt.last_root_ok != 0u)
+                if ((pout.actions & PHONE_ACT_STREAM_RUN) && rt.in_gameplay) {
+                    if (rt.stream_world_bound)
+                        ps5_stream_world_sync(&rt.ps5_world, stream_want_scan(&rt), !rt.pause_map);
+                    bool ok = stream_run_timed(&rt.stream, pout.stream_id, mono_us / 1000, 0, stream_plane, &rt);
+                    if (rt.stream_world_bound)
+                        ps5_stream_world_flush_frame(&rt.ps5_world);
+                    if (ok && pout.stream_id == FX_CLEAR) reset_power_ui(&rt);
+                    announce("%s: %s", stream_labels[pout.stream_id].label,
+                             ok ? "Accepted" : "Busy or unavailable");
+                    rt.ui_force_push = true;
+                    phone_app_mark_dirty(&rt.app);
+                }
+
+                if (bound_now)
                     ps5_injector_set_native_label_visible(&sess, !pout.hide_native_label);
 
                 // --- Handle Opt-In Settings Toggles (AutoSave Guard & Unlock All Cheats) ---
@@ -1242,12 +2165,16 @@ int main(void)
 
                 // Vehicle spawner.
                 uint16_t req_veh_id = VEHICLE_ID_NONE;
-                if (pout.actions & PHONE_ACT_SPAWN_VEHICLE)
-                    req_veh_id = pout.requested_vehicle_id;
-                else if (rt.pending_http_vehicle_id != VEHICLE_ID_NONE) {
+                unsigned finish_op = 0;
+                bool remote_vehicle = rt.pending_http_vehicle_id != VEHICLE_ID_NONE;
+                if (rt.pending_http_vehicle_id != VEHICLE_ID_NONE) {
+                    finish_op = rt.pending_finish;
+                    rt.pending_finish = 0;
                     req_veh_id = rt.pending_http_vehicle_id;
                     rt.pending_http_vehicle_id = VEHICLE_ID_NONE;
-                }
+                } else if ((pout.actions & PHONE_ACT_SPAWN_VEHICLE) && !rt.finish_pending &&
+                           !(rt.spawn.settle_active && rt.spawn.finish_op))
+                    req_veh_id = pout.requested_vehicle_id;
 
                 if (req_veh_id != VEHICLE_ID_NONE && shared.in_gameplay && rt.spawn.phase == SPAWN_IDLE) {
                     const VehicleEntry *ve = vehicle_by_id(req_veh_id);
@@ -1256,10 +2183,18 @@ int main(void)
                         if (!ps5_injector_lookup_model(&sess, ve->hash, &model)) {
                             announce("Spawn Failed: %s (model unavailable)", ve->name);
                         } else if (ps5_injector_prep_stream(&sess, model)) {
+                            rt.spawn.finish_op = finish_op;
+                            rt.spawn.cancelled = false;
+                            rt.spawn.launch_seq = rt.pending_launch;
+                            rt.spawn.finish_car = rt.pending_car;
                             rt.spawn.phase = SPAWN_WAIT_REQ;
                             rt.spawn.vehicle_id = ve->id;
                             rt.spawn.hash = ve->hash;
                             rt.spawn.name = ve->name;
+                            rt.spawn.tag_label[0] = 0;
+                            if (rt.nametags_enabled && rt.stream_world_has_script)
+                                snprintf(rt.spawn.tag_label, sizeof(rt.spawn.tag_label), "%s",
+                                         remote_vehicle ? rt.pending_vehicle_tag : ve->name);
                             rt.spawn.is_aircraft = (ve->is_aircraft != 0u);
                             rt.spawn.start_us = shared.now_us;
                             rt.spawn.rpc_seq = 0u;
@@ -1316,8 +2251,12 @@ int main(void)
                         rt.nofall_applied = true;
                         rt.last_nofall_us = shared.now_us;
                     } else if (!want_nf && rt.nofall_applied && rpc_free(&rt.rpc_q)) {
-                        rpc_push(&rt.rpc_q, GTA6_RVA_SET_ENTITY_FLAG, shared.ped_ptr, GTA6_ENT_FLAG_PED_NO_FALL, 0, 0, 0, 0, 0, 0);
-                        rt.nofall_applied = false;
+                        // A temporary jump or drop may still own the same bit.
+                        if (!rt.stream_world_has_script || ps5_stream_refresh(&rt.ps5_world)) {
+                            if (!rt.stream_world_has_script || !rt.ps5_world.snap.sjump_nofall_on)
+                                rpc_push(&rt.rpc_q, GTA6_RVA_SET_ENTITY_FLAG, shared.ped_ptr, GTA6_ENT_FLAG_PED_NO_FALL, 0, 0, 0, 0, 0, 0);
+                            rt.nofall_applied = false;
+                        }
                     }
 
                     if (shared.veh_valid && shared.veh_ptr != 0u) {
@@ -1353,7 +2292,7 @@ int main(void)
                 // --- Step Pad Sequencer / Chord Injector ---
                 uint32_t pad_inject_mask = 0u;
                 uint16_t seq_done_id = VCHEAT_ID_NONE;
-                if (rt.phone_obj == 0u && rt.seq.phase != VSEQ_CHORD) {
+                if (rt.pause_map || (rt.phone_obj == 0u && rt.seq.phase != VSEQ_CHORD)) {
                     vanilla_seq_cancel(&rt.seq);
                 } else {
                     vanilla_seq_step(&rt.seq, shared.now_us, &pad_inject_mask, &seq_done_id);
@@ -1387,6 +2326,9 @@ int main(void)
                 PhoneCmdBlock cmd;
                 memset(&cmd, 0, sizeof(cmd));
                 uint32_t pad_block_mask = pout.pad_block_mask;
+                if (rt.powers.free_cam && !rt.app.phone_open && !rt.pause_map && rt.in_gameplay)
+                    pad_block_mask |= GAME_PAD_L1 | GAME_PAD_R1 | GAME_PAD_UP | GAME_PAD_DOWN |
+                                      GAME_PAD_LEFT | GAME_PAD_RIGHT | GAME_PAD_CIRCLE;
                 if (rt.seq.phase != VSEQ_IDLE && rt.seq.phase != VSEQ_CHORD) {
                     pad_block_mask |= GAME_PAD_L1 | GAME_PAD_R1 |
                                       GAME_PAD_UP | GAME_PAD_DOWN | GAME_PAD_LEFT | GAME_PAD_RIGHT |
@@ -1415,6 +2357,11 @@ int main(void)
                 if (rpc_ready && shared.in_gameplay) {
                     DirectSpawnState *sp = &rt.spawn;
                     if (sp->phase != SPAWN_IDLE) {
+                        // A cancelled stream still owns its request until the
+                        // outstanding RPC acknowledges and the release runs.
+                        if (sp->cancelled && sp->phase < SPAWN_WAIT_EXEC &&
+                            (!sp->rpc_seq || shared.applied_seq == sp->rpc_seq))
+                            sp->phase = SPAWN_CHECK_A;
                         if (sp->phase == SPAWN_WAIT_REQ && sp->rpc_seq == 0u) {
                             rpc_out.rva = GTA6_RVA_STREAM_REQUEST;
                             rpc_out.args[0] = req_va;
@@ -1432,8 +2379,9 @@ int main(void)
                         if (!has_rpc && sp->phase == SPAWN_CHECK_A) {
                             bool timed_out = (shared.now_us >= sp->start_us &&
                                               (shared.now_us - sp->start_us) >= UINT64_C(6000000));
-                            if (timed_out) {
-                                announce("Spawn Timed Out: %s", sp->name);
+                            if (timed_out || sp->cancelled) {
+                                sp->finish_op = 0;
+                                if (!sp->cancelled) announce("Spawn Timed Out: %s", sp->name);
                                 rt.ui_force_push = true;
                                 if ((shared.stream_req & 0x3FFFu) != 0u) {
                                     rpc_out.rva = GTA6_RVA_STREAM_RELEASE;
@@ -1483,7 +2431,10 @@ int main(void)
                                 sp->phase = SPAWN_CHECK_A;
                             }
                         } else if (!has_rpc && sp->phase == SPAWN_WAIT_EXEC && shared.applied_seq == sp->rpc_seq) {
-                            announce("Spawned: %s", sp->name);
+                            if (sp->finish_op && !sp->settle_active) {
+                                announce("Vehicle ready, customization unavailable");
+                                sp->finish_op = 0;
+                            } else announce("Spawned: %s", sp->name);
                             rt.completed_vehicle_id = sp->vehicle_id;
                             rt.ui_force_push = true;
                             if ((shared.stream_req & 0x3FFFu) != 0u) {
@@ -1515,12 +2466,28 @@ int main(void)
                     }
                 }
 
+                // The spawn RPC first resets LAST_CHEAT_VEH to its invalid sentinel.
+                // Publish only a newly resolved handle. The script verifies model and GUID.
+                if (rt.spawn.tag_label[0] && rt.spawn.settle_active && shared.in_gameplay &&
+                    rt.spawn.phase == SPAWN_IDLE && shared.now_us - rt.spawn.settle_start_us <= 3000000u) {
+                    uint32_t handle;
+                    uint64_t ptr;
+                    float xf[12], pos[3];
+                    if (ps5_injector_read_last_cheat_veh(&sess, &handle) && handle &&
+                        (handle & 0x1ffffu) != 0x1ffffu &&
+                        ps5_injector_resolve_veh_handle(&sess, handle, &ptr, xf, pos) &&
+                        ps5_stream_world_tag_vehicle(&rt.ps5_world, ptr, handle, rt.spawn.hash, rt.spawn.tag_label))
+                        rt.spawn.tag_label[0] = 0;
+                }
+
                 // Post-spawn ground settle (drops newly spawned vehicles cleanly onto wheels!).
                 if (rpc_ready && !cmd.flags && rt.spawn.settle_active && shared.in_gameplay && rt.spawn.phase == SPAWN_IDLE) {
                     DirectSpawnState *sp = &rt.spawn;
                     if (shared.now_us >= sp->settle_start_us &&
                         (shared.now_us - sp->settle_start_us) > UINT64_C(3000000)) {
                         sp->settle_active = false;
+                        if (sp->finish_op) announce("Vehicle ready, customization timed out");
+                        sp->finish_op = 0;
                     } else {
                         uint32_t lh = 0u;
                         uint64_t lptr = 0u;
@@ -1550,6 +2517,16 @@ int main(void)
                                 plog("Spawn settle %s: h=0x%x z=%.2f -> %.2f (dz=%.2f)",
                                      sp->settle_name ? sp->settle_name : "veh",
                                      lh, lpos[2], target_z, cmd.z_nudge);
+                                if (sp->finish_op) {
+                                    // Settling must not zero the velocity just issued by a launch.
+                                    if (sp->finish_op == GARAGE_LAUNCH) cmd.flags = 0;
+                                    if (ps5_stream_garage(&rt.ps5_world, sp->finish_op, lptr, lh,
+                                                          sp->finish_car, sp->launch_seq)) {
+                                        rt.garage_seq = rt.ps5_world.snap.garage.seq;
+                                        rt.finish_pending = true;
+                                    } else announce("Vehicle ready, customization unavailable");
+                                    sp->finish_op = 0;
+                                }
                                 sp->settle_active = false;
                             }
                         }
@@ -1581,7 +2558,7 @@ int main(void)
                     uint32_t scnt = phone_app_build_ui(&rt.app, &pin_now, ui_circles, &ccnt,
                                                        ui_polys, &pcnt, ui_slots);
                     rt.ui_force_push = !ps5_injector_write_phone_ui(
-                        &sess, rt.phone_obj, rt.phone_gen, rt.home_child_idx, pout.hide_native_label,
+                        &sess, rt.phone_obj, rt.phone_gen, rt.home.home_index, pout.hide_native_label,
                         ui_circles, ccnt, ui_polys, pcnt, ui_slots, scnt, ++rt.render_seq);
                 }
             }
@@ -1593,11 +2570,34 @@ int main(void)
             sleep_ms(4u);
         }
 
+        if (ps5_injector_process_alive(&sess) && (rt.stream.remote || rt.stream.active || rt.stream_world_has_script)) {
+            rt.local_powers = rt.stream_world_has_script;
+            stream_disable(&rt);
+            uint64_t end_us = monotonic_us() + UINT64_C(2000000);
+            while (ps5_injector_process_alive(&sess) && monotonic_us() < end_us &&
+                   (rt.stream.active || rt.local_powers || ps5_stream_world_clear_pending(&rt.ps5_world))) {
+                if (rt.local_powers) stream_disable(&rt);
+                if (rt.stream_world_bound)
+                    ps5_stream_world_sync(&rt.ps5_world, false, rt.in_gameplay);
+                stream_tick(&rt.stream, monotonic_us() / 1000);
+                if (rt.stream_world_bound)
+                    ps5_stream_world_flush_frame(&rt.ps5_world);
+                sleep_ms(25u);
+            }
+            if (rt.local_powers || ps5_stream_world_clear_pending(&rt.ps5_world))
+                plog("Power cleanup not acknowledged before shutdown");
+        } else {
+            reset_power_ui(&rt);
+        }
+        if (rt.stream_world_bound && ps5_injector_process_alive(&sess))
+            ps5_stream_world_restore_water(&rt.ps5_world);
         rt.sess = NULL;
+        rt.stream_world_bound = false;
+        rt.stream_world_has_script = false;
         rt.attached = false;
         if (rt.max_stats.active)
-            max_stats_finish(&rt, "GTA VI closed before it finished");
-        if (g_stop || http.shutdown_requested) {
+            max_stats_finish(&rt, lost_ui ? "Phone Menu lost the game UI" : "GTA VI closed before it finished");
+        if (g_stop || http.shutdown_requested || lost_ui) {
             if (ps5_injector_process_alive(&sess)) {
                 if (rt.unlock_cache.active &&
                     !ps5_injector_set_cheat_unlock(&sess, &rt.unlock_cache, false, NULL, 0))
@@ -1608,18 +2608,23 @@ int main(void)
                 }
             }
             ps5_injector_detach(&sess);
-        } else {
-            plog("GTA VI exited. Returning to standby.");
+        }
+        if (!g_stop && !http.shutdown_requested) {
+            plog("%s Returning to standby.", lost_ui ? "Phone Menu no longer owns the UI." : "GTA VI exited.");
             // Never carry requests, flags, pointers or pad state into the next game.
             // Keep a finished job long enough to deliver a pending HTTP response.
             PlayerMaxStatsResult result = rt.max_stats.res;
             memset(&rt, 0, sizeof(rt));
+            rt.overlay_enabled = rt.nametags_enabled = true;
             rt.max_stats.res = result;
+            rt.ui_conflict = lost_ui && sess.ui_owner == PHONE_UI_OTHER;
             phone_app_init(&rt.app);
+            load_creator_files(&rt);
             vanilla_seq_init(&rt.seq);
             addons_init(&rt.addons);
             rt.direct_cf_strength = 10;
-            rt.last_native_selected = rt.home_child_idx = rt.last_child0_children = -1;
+            rt.last_child0_children = -1;
+            phone_home_reset(&rt.home);
         }
     }
 

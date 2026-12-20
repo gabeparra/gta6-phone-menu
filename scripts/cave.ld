@@ -12,6 +12,7 @@ SECTIONS
     .cave 0x10 : {
         KEEP(*(.cave.entry))
         KEEP(*(.cave.ui))
+        KEEP(*(.cave.script))
         *(.text*)
     }
     /DISCARD/ : {

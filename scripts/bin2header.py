@@ -52,6 +52,7 @@ def main() -> int:
     ap.add_argument("--array", required=True)
     ap.add_argument("--entry", required=True)
     ap.add_argument("--ui-entry", default="")
+    ap.add_argument("--script-entry", default="")
     ap.add_argument("--sentinel", required=True)
     ap.add_argument("--hdr-sentinel", default="")
     args = ap.parse_args()
@@ -64,6 +65,7 @@ def main() -> int:
 
     hook_off = find_symbol(args.nm, args.elf, args.entry)
     ui_hook_off = find_symbol(args.nm, args.elf, args.ui_entry) if args.ui_entry else None
+    script_hook_off = find_symbol(args.nm, args.elf, args.script_entry) if args.script_entry else None
     sentinel_val = int(args.sentinel, 0)
     imm_off = find_unique_u64(data, sentinel_val, "sentinel", start=hook_off)
 
@@ -87,6 +89,8 @@ def main() -> int:
     ]
     if ui_hook_off is not None:
         lines.append(f"#define {args.prefix}_UI_HOOK_OFF UINT64_C(0x{ui_hook_off:x})")
+    if script_hook_off is not None:
+        lines.append(f"#define {args.prefix}_SCRIPT_HOOK_OFF UINT64_C(0x{script_hook_off:x})")
     lines.append(f"#define {args.prefix}_SHARED_IMM_OFF {imm_off}u")
     if hdr_imm_off is not None:
         lines.append(f"#define {args.prefix}_HDR_SHARED_OFF {hdr_imm_off}u")

@@ -7,8 +7,9 @@
 
 enum {
     PHONE_HTTP_PORT = 9137,
-    HTTP_BUFFER_SIZE = 8192,
-    HTTP_BODY_MAX = 7680 // leaves room for the response headers
+    HTTP_REQUEST_MAX = 8192,
+    HTTP_BUFFER_SIZE = 32768,
+    HTTP_BODY_MAX = HTTP_BUFFER_SIZE - 512 // leaves room for the response headers
 };
 
 typedef struct {
@@ -33,7 +34,15 @@ typedef struct {
     // then start=false every tick until it returns a non-zero body length. It must always finish
     // on its own deadline; the server only drops the client if it does not.
     size_t (*max_stats_cb)(void *ctx, bool start, char *out, size_t cap);
+    // Empty id requests the catalog. Remote control is opt-in.
+    size_t (*stream_cb)(void *ctx, const char *id, char *out, size_t cap);
+    // Unified POST /trigger JSON receiver envelope for local HTTP stream clients.
+    size_t (*trigger_cb)(void *ctx, const char *json_body, char *out, size_t cap);
+    // Extended capability catalog for GET /trigger/actions discovery.
+    size_t (*trigger_catalog_cb)(void *ctx, char *out, size_t cap);
     bool (*cmd_cb)(void *ctx, const char *cmd, int val);
+    // Debug builds only (PHONE_DEBUG_HTTP): GET /debug[/<query>] diagnostics for hardware bring-up.
+    size_t (*debug_cb)(void *ctx, const char *query, char *out, size_t cap);
     void *ctx;
 } PhoneHttp;
 
@@ -43,9 +52,17 @@ bool phone_http_open(PhoneHttp *http, uint32_t address, uint16_t port);
 void phone_http_tick(PhoneHttp *http);
 void phone_http_close(PhoneHttp *http);
 
-// Loopback HTTP/1.0 client for Flying Cars and Physique.
+// Loopback HTTP/1.0 client for local add-ons.
 // Requires a complete 200 response within one timeout budget. Pass NULL to discard the body.
 bool phone_http_loopback_req(uint16_t port, const char *method, const char *path,
                              int timeout_ms, char *body_out, size_t body_cap);
+
+// Distinguish an explicit refusal from a timeout when talking to local add-ons.
+typedef enum {
+    PHONE_REPLY_OK, PHONE_REPLY_DECLINED, PHONE_REPLY_UNREACHABLE,
+    PHONE_REPLY_TIMEOUT, PHONE_REPLY_INVALID, PHONE_REPLY_IO
+} PhoneReply;
+PhoneReply phone_http_loopback_result(uint16_t port, const char *method, const char *path,
+                                      int timeout_ms, char *body_out, size_t body_cap);
 
 #endif
