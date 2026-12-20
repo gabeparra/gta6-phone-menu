@@ -19,7 +19,7 @@ This is a free, unofficial mod. You'll need a jailbroken console with a payload 
 </p>
 
 <p align="center">
-  <a href="https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.2"><b>Download v0.2 (prerelease)</b></a> ·
+  <a href="https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.3"><b>Download v0.3 (prerelease)</b></a> ·
   <a href="docs/gallery.md"><b>See all 50 screenshots</b></a> ·
   <a href="#quick-start"><b>Quick start</b></a> ·
   <a href="#build-from-source"><b>Build from source</b></a>
@@ -41,7 +41,7 @@ If you're volunteering, your setup is enough. Please wait for a build that match
 Use a copy of GTA VI you own and stay offline. Don't use the menu in multiplayer. Unauthorized software can violate [PlayStation's terms](https://www.playstation.com/en-us/legal/ps5-ssla/) and put your access to online services at risk. The menu comes without a warranty.
 
 1. Check your title ID and game update against the build above. Make a separate manual save before trying cheats or changing stats.
-2. Download `gta6-phone-menu.elf` from the [v0.2 prerelease](https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.2) or [build it yourself](#build-from-source). Send the ELF to your PS5's payload loader before or after launching GTA VI. For a loader on port `9021`, set `PS5_IP` to your console's address and run the following from the folder where you saved the ELF.
+2. Download `gta6-phone-menu.elf` from the [v0.3 prerelease](https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.3) or [build it yourself](#build-from-source). Send the ELF to your PS5's payload loader before or after launching GTA VI. For a loader on port `9021`, set `PS5_IP` to your console's address and run the following from the folder where you saved the ELF.
 
    ```sh
    nc -w 3 "$PS5_IP" 9021 < gta6-phone-menu.elf
