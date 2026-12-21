@@ -42,7 +42,7 @@ CAVE_CFLAGS := -std=c11 -Oz -ffunction-sections -fdata-sections -Wall -Wextra -W
                -mno-red-zone -mno-avx -msse2
 
 # DEBUG_HTTP=1 builds the hardware bring-up ELF: it adds the read-only GET /debug routes and marks the version.
-VERSION ?= 0.3
+VERSION ?= 0.4
 DEBUG_HTTP ?= 0
 ifeq ($(DEBUG_HTTP),1)
     PS5_DEFS := -DPHONE_DEBUG_HTTP -DPHONE_MENU_VERSION='"$(VERSION)-debug"'

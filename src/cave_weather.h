@@ -16,7 +16,7 @@ static __attribute__((noinline))
 void weather_set(uint64_t base, StreamIpcBlock *st, uint32_t hash, uint64_t options)
 {
     uint32_t ms = (uint32_t)(options >> 32);
-    if (ms > 120000) ms = 120000;
+    if (ms > 300000u) ms = 300000u;
     if (hash) {
         uint64_t args[7], ret[4];
         cave_zero_u64(args, 7);

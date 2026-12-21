@@ -9,27 +9,27 @@ If another mod already owns the script-thread call site (`0x06C7C1FB`), Phone Me
 1. Open **Cheats > Settings > Stream Effects**. Leave **Allow stream** off when using effects manually from the phone.
 2. Row 2 is **3D Donor Tags**, toggling floating world-space sender labels rendered over spawned vehicles and bodyguards directly on the gameplay HUD (visible even with the phone closed).
 3. Row 3 is **In-Game Overlay**, toggling customizable donor messages independently of 3D tags.
-4. To connect a local stream tool or custom HTTP client on a trusted LAN, switch **Allow stream** on and point it at `http://<ps5-ip>:9137/trigger` (and `GET /trigger/actions` for bilingual action discovery). Turning **Allow stream** off requests recovery and disables remote triggers.
+4. To connect a local stream tool or custom HTTP client on a trusted LAN, switch **Allow stream** on. The menu generates a fresh 6-digit **Pairing PIN**, displays it in the phone menu and PS5 notification (never in logs or `/status`), and requires the `X-GiftBridge-Pin: <PIN>` header on `GET /trigger/actions`, `POST /trigger`, `GET /actions`, and `POST /actions/<id>` (`401 Unauthorized` when missing or wrong). Point your client at `http://<ps5-ip>:9137/trigger` and enter the shown PIN. Turning **Allow stream** off clears the PIN, requests recovery, and disables remote triggers.
 
-The local HTTP service has no authentication. Never expose port `9137` outside a trusted private network.
+Never expose port `9137` outside a trusted private network.
 
 ## Core timed effects
 
 | ID | English | Português | Behavior |
 | --- | --- | --- | --- |
-| `hurricane` | Hurricane | Furacão | Save current weather, force a storm, then restore automatically after 15 seconds. |
-| `meteor-traffic` | Meteors + traffic | Meteoros e trânsito | Daylight mid-air bursts, light trails, and up to six bouncing vehicles for 8 seconds. |
-| `vortex` | Black hole | Buraco negro | Illuminated center ahead of the player with up to six vehicles hovering in orbit for 8 seconds. |
+| `hurricane` | Hurricane | Furacão | Save current weather, force a storm, then restore automatically after 15 seconds (custom `durationMs` up to 300 s single / 600 s boosted). |
+| `meteor-traffic` | Meteors + traffic | Meteoros e trânsito | Daylight mid-air bursts, light trails, and up to six bouncing vehicles for 8 seconds default (custom `durationMs` up to 300 s single / 600 s boosted, fading cleanly against the actual remaining deadline). |
+| `vortex` | Black hole | Buraco negro | Illuminated center ahead of the player with up to six vehicles hovering in orbit for 8 seconds default (custom `durationMs` up to 300 s single / 600 s boosted, numeric `params` for `strength` `0.25..3.0` and `radius` `10..80` m, fading cleanly against the actual remaining deadline). |
 | `plane` | Spawn Dodo | Criar avião Dodo | Spawns a Dodo aircraft through the vehicle queue. |
-| `water` | Flood | Inundar | Reversible local coastal flood patch, restored cleanly after 10 seconds. |
-| `dog` | Turn into a dog | Vira cachorro | Swaps to a dog briefly and restores the original protagonist after 12 seconds. |
+| `water` | Flood | Inundar | Reversible local coastal flood patch, restored cleanly after 10 seconds (custom `durationMs` up to 300 s single / 600 s boosted). |
+| `dog` | Turn into a dog | Vira cachorro | Swaps to a dog briefly and restores the original protagonist after 12 seconds (custom `durationMs` up to 300 s single / 600 s boosted). |
 | `clear` | Clear effect | Encerrar efeito | Stops active powers, clears tracked props, and triggers early scene recovery. Spawned vehicles remain. |
 
-- `GET /actions` lists the core actions with `label` and `labelPt`.
-- `POST /actions/<id>` accepts an empty JSON object and returns HTTP `409` if unavailable, busy, recovering, or cooling down.
-- `GET /trigger/actions` publishes up to 87 actions (78 with remote props and teleports locked; 87 with both enabled) with English and Portuguese labels and parameter hints.
-- `POST /trigger` accepts a structured JSON envelope (`action`, `value`, `sender`, `giftName`, `durationMs`, `params`, `phase`, `overlay`) while **Allow stream** is on. In addition to the core effects (supporting custom `durationMs` and duration boost), it supports `floating_nametags`, `hud_overlay`, `shoutout`, `vehicle` (`1..251`), `random_color`, `rainbow_car`, `random_clothes` / `random_outfit`, `vehicle_boost` / `nitro`, `vehicle_jump`, `despawn_vehicle`, `super_jump`, `no_ragdoll`, `ragdoll_now`, `heal`, `wanted` (`0..5` stars), `clear_wanted`, `never_wanted` (quiet max-wanted clamping without duplicate "Heat cleared" popups), `weather` (with timed auto-unpin), `time` (`hour`/`minute`/`freeze`), `fireworks`, `launch_traffic`, `skydive`, `tp_waypoint`, `spawn_bodyguard`, `despawn_bodyguards`, `toast`, and all **Powers (Beta)** actions below.
-- `GET /status` reports `version`, `attached`, `in_gameplay`, `nametags_enabled`, `overlay_enabled`, and `stream` (`enabled`, `active`, `seconds`, `phase`, `supported`, `backend`).
+- `GET /actions` lists the core actions with `label` and `labelPt` (requires `X-GiftBridge-Pin` while **Allow stream** is on).
+- `POST /actions/<id>` accepts an empty JSON object and returns HTTP `401` on missing/wrong PIN or HTTP `409` if unavailable, busy, recovering, or cooling down.
+- `GET /trigger/actions` publishes up to 87 actions (78 with remote props and teleports locked; 87 with both enabled) with English and Portuguese labels and parameter hints (including `vortex` `strength` and `radius`).
+- `POST /trigger` accepts a structured JSON envelope (`action`, `value`, `sender`, `giftName`, `durationMs`, `params`, `phase`, `overlay`) while **Allow stream** is on and the `X-GiftBridge-Pin` header matches. Timed scenes and weather accept up to 300 s single / 600 s boosted. In addition to the core effects, it supports `floating_nametags`, `hud_overlay`, `shoutout`, `vehicle` (`1..251`), `random_color`, `rainbow_car`, `random_clothes` / `random_outfit`, `vehicle_boost` / `nitro`, `vehicle_jump`, `despawn_vehicle`, `super_jump`, `no_ragdoll`, `ragdoll_now`, `heal`, `wanted` (`0..5` stars), `clear_wanted`, `never_wanted` (quiet max-wanted clamping without duplicate "Heat cleared" popups), `weather` (with timed auto-unpin up to 300 s), `time` (`hour`/`minute`/`freeze`), `fireworks`, `launch_traffic`, `skydive`, `tp_waypoint`, `spawn_bodyguard`, `despawn_bodyguards`, `toast`, and all **Powers (Beta)** actions below.
+- `GET /status` reports `version`, `attached`, `in_gameplay`, `pin_required`, `nametags_enabled`, `overlay_enabled`, and `stream` (`enabled`, `active`, `seconds`, `phase`, `supported`, `backend`). It never exposes the active PIN.
 
 ## In-game donor overlay and timing
 

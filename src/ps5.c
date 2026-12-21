@@ -275,6 +275,10 @@ static void plog(const char *fmt, ...)
     fflush(stdout);
 }
 
+#ifndef PHONE_MENU_VERSION
+#define PHONE_MENU_VERSION "0.4"
+#endif
+
 static void announce(const char *fmt, ...)
 {
     Notice notice;
@@ -284,9 +288,23 @@ static void announce(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
-    snprintf(notice.message, sizeof(notice.message), "GTA VI Phone Menu | %s", body);
-    plog("NOTIFY: %s", body);
+    snprintf(notice.message, sizeof(notice.message), "GTA VI Phone Menu v" PHONE_MENU_VERSION " | %s", body);
+    // The on-screen pairing code must stay out of the log ring, file and console.
+    char *pin = strstr(body, " | PIN: ");
+    if (pin) *pin = '\0';
+    plog("NOTIFY [v" PHONE_MENU_VERSION "]: %s", body);
     sceKernelSendNotificationRequest(0, &notice, sizeof(notice), 0);
+}
+
+static bool set_stream_mode(PhoneRuntime *rt, bool enabled, uint64_t now)
+{
+    bool was_enabled = rt->stream.remote;
+    if (!stream_set_remote(&rt->stream, enabled, now)) return false;
+    if (enabled && !was_enabled)
+        announce("Streamer Mode ON | PIN: %s", rt->stream.pairing_pin);
+    rt->ui_force_push = true;
+    phone_app_mark_dirty(&rt->app);
+    return true;
 }
 
 static int acquire_instance_lock(void)
@@ -321,20 +339,16 @@ static uint64_t monotonic_us(void)
     return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)ts.tv_nsec / UINT64_C(1000);
 }
 
-#ifndef PHONE_MENU_VERSION
-#define PHONE_MENU_VERSION "0.3"
-#endif
-
 static size_t http_status(void *ctx, char *out, size_t cap)
 {
     const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
     if (!rt)
-        return (size_t)snprintf(out, cap, "{\"attached\":false}\n");
+        return (size_t)snprintf(out, cap, "{\"attached\":false,\"pin_required\":false}\n");
     char stream[224];
     if (!stream_status_json(&rt->stream, stream, sizeof(stream))) return 0;
     return (size_t)snprintf(out, cap,
         "{\"mod\":\"gta6-phone-menu\",\"version\":\"" PHONE_MENU_VERSION "\",\"attached\":%s,\"in_gameplay\":%s,"
-        "\"ui_conflict\":%s,\"phone_open\":%s,\"app_open\":%s,\"page\":%d,\"page_title\":\"%s\","
+        "\"pin_required\":%s,\"ui_conflict\":%s,\"phone_open\":%s,\"app_open\":%s,\"page\":%d,\"page_title\":\"%s\","
         "\"vehicle_count\":%d,\"vehicle_categories\":%d,"
         "\"direct_toggles\":%" PRIu32 ",\"direct_cf\":%d,"
         "\"save_guard_enabled\":%s,\"save_guard_clears\":%" PRIu32 ","
@@ -349,6 +363,7 @@ static size_t http_status(void *ctx, char *out, size_t cap)
         "\"hook_calls\":%" PRIu64 "}\n",
         rt->attached ? "true" : "false",
         rt->in_gameplay ? "true" : "false",
+        rt->stream.pairing_pin[0] ? "true" : "false",
         rt->ui_conflict ? "true" : "false",
         rt->app.phone_open ? "true" : "false",
         rt->app.app_open ? "true" : "false",
@@ -1050,10 +1065,8 @@ static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
                       if (w_ < 0 || (size_t)w_ >= cap - n) return 0; n += (size_t)w_; } while (0)
     if (!strcmp(query, "allow")) {
         // Bring-up shortcut for the three in-game consent switches, so a reload does not need the phone.
-        bool ok = stream_set_remote(&rt->stream, true, monotonic_us() / 1000);
+        bool ok = set_stream_mode(rt, true, monotonic_us() / 1000);
         if (ok) rt->stream.allow_remote_props = rt->stream.allow_remote_teleports = true;
-        rt->ui_force_push = true;
-        phone_app_mark_dirty(&rt->app);
         DBG("{\"allow\":%s}\n", ok ? "true" : "false");
         return n;
     }
@@ -1100,7 +1113,8 @@ static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
               ps5_injector_read_mem(rt->sess, wtable + (uint64_t)wcur * GTA6_WEATHER_ENTRY_STRIDE, &wcur_hash, 4);
     bool w6 = w2 && wtable >= 0x100000 && wnext >= 0 && wnext < 256 &&
               ps5_injector_read_mem(rt->sess, wtable + (uint64_t)wnext * GTA6_WEATHER_ENTRY_STRIDE, &wnext_hash, 4);
-    DBG("{\"ipc\":{\"magic\":\"0x%08x\",\"version\":%u,\"ready\":%u,\"ticks\":%u,\"script_us\":%llu},",
+    DBG("{\"debug_pin\":\"%s\",", rt->stream.pairing_pin);
+    DBG("\"ipc\":{\"magic\":\"0x%08x\",\"version\":%u,\"ready\":%u,\"ticks\":%u,\"script_us\":%llu},",
         b.magic, b.version, b.ready, b.script_ticks, (unsigned long long)b.script_us);
     static CaveUiBlock ui;
     bool have_ui = ps5_injector_read_ui_telemetry(rt->sess, &ui);
@@ -1202,7 +1216,7 @@ static void stream_disable(PhoneRuntime *rt)
 {
     if (rt->stream.remote || rt->local_powers || (rt->stream.active && rt->stream.phase != FX_RESTORING)) {
         uint64_t now = monotonic_us() / 1000;
-        stream_set_remote(&rt->stream, false, now);
+        set_stream_mode(rt, false, now);
         if (!stream_available(&rt->stream, FX_CLEAR) ||
             stream_run(&rt->stream, FX_CLEAR, now, stream_plane, rt) || !rt->stream_world_has_script)
             reset_power_ui(rt);
@@ -1451,6 +1465,7 @@ int main(void)
 
     PhoneHttp http = PHONE_HTTP_CLOSED;
     http.log_ring = g_log_buf;
+    http.required_pin = rt.stream.pairing_pin;
     http.status_cb = http_status;
     http.phone_cb = http_phone;
     http.ui_dump_cb = http_ui_dump;
@@ -1777,11 +1792,10 @@ int main(void)
                                                       shared.now_us, done_cheat, done_veh);
                 PhoneAppOutput pout = phone_app_step(&rt.app, &pin);
                 if ((pout.actions & PHONE_ACT_STREAM_SWITCH) && rt.in_gameplay) {
-                    bool ok = stream_set_remote(&rt.stream, pout.allow_stream, mono_us / 1000);
-                    announce(!ok ? "Wait for effect recovery." :
-                             pout.allow_stream ? "Stream controls on" : "Stream controls off");
-                    rt.ui_force_push = true;
-                    phone_app_mark_dirty(&rt.app);
+                    if (!set_stream_mode(&rt, pout.allow_stream, mono_us / 1000))
+                        announce("Wait for effect recovery.");
+                    else if (!pout.allow_stream)
+                        announce("Streamer Mode OFF");
                 }
                 if ((pout.actions & PHONE_ACT_NAMETAGS) && rt.in_gameplay) {
                     if (!trigger_nametags(&rt, pout.nametags_enabled)) announce("Tags unavailable");

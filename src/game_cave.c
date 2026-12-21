@@ -1075,9 +1075,15 @@ void script_scan_vehicles(PhoneShared *s, StreamIpcBlock *st, const float ppos[3
 
     const uint32_t *flags = (const uint32_t *)(uintptr_t)flags_va;
     float max_r2 = *(const volatile float *)&st->c_scan_r2;
-    uint32_t out_n = 0u;
+    // A trigger uses the latest snapshot. Fill spare slots with candidates up to
+    // 80 m from a center 15 m ahead, without displacing the usual nearby cars.
+    float outer_r2 = st->want_scan ? scalar(95 * 95 + 4 * 4) : max_r2;
+    uint32_t outer[STREAM_IPC_MAX_VEHS], outer_n = 0u, out_n = 0u;
+    uint32_t moving = st->motion_ttl ? st->motion_count : 0u;
+    if (moving > STREAM_IPC_MAX_MOTIONS) moving = STREAM_IPC_MAX_MOTIONS;
 
-    for (uint32_t i = 0; i < cap && out_n < STREAM_IPC_MAX_VEHS; ++i) {
+    for (uint32_t scan = 0; scan < cap + outer_n && out_n < STREAM_IPC_MAX_VEHS; ++scan) {
+        uint32_t i = scan < cap ? scan : outer[scan - cap];
         if (((~flags[i]) & 0x1FFFFu) != 0u)
             continue;
         uint64_t vptr = arr + (uint64_t)i * (uint64_t)stride;
@@ -1095,8 +1101,19 @@ void script_scan_vehicles(PhoneShared *s, StreamIpcBlock *st, const float ppos[3
         float dx = vpos[0] - ppos[0];
         float dy = vpos[1] - ppos[1];
         float dz = vpos[2] - ppos[2];
-        if (dx * dx + dy * dy + dz * dz > max_r2)
-            continue;
+        uint64_t id = ((uint64_t)vh << 32) | (vptr & UINT64_C(0xFFFFFFFF));
+        float r2 = dx * dx + dy * dy + dz * dz;
+        if (r2 > max_r2) {
+            if (moving) {
+                // Follow captured cars until the scene's own tether releases them.
+                uint32_t j = 0;
+                while (j < moving && st->motions[j].id != id) ++j;
+                if (j == moving) continue;
+            } else if (scan < cap) {
+                if (r2 <= outer_r2 && outer_n < STREAM_IPC_MAX_VEHS) outer[outer_n++] = i;
+                continue;
+            }
+        }
 
         uint64_t guid[2];
         guid[0] = 0u;
@@ -1119,7 +1136,7 @@ void script_scan_vehicles(PhoneShared *s, StreamIpcBlock *st, const float ppos[3
         uint32_t pop = (*(const uint32_t *)(ent + GTA6_ENT_POP_FLAGS_OFF) >> 18) & 0xFu;
 
         StreamVehSnap *dst = &st->vehs[out_n++];
-        dst->id = ((uint64_t)vh << 32) | (vptr & UINT64_C(0xFFFFFFFF));
+        dst->id = id;
         dst->ptr = vptr;
         dst->guid[0] = guid[0];
         dst->guid[1] = guid[1];

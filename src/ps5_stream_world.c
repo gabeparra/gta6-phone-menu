@@ -787,7 +787,7 @@ bool ps5_stream_world_paint_vehicle(Ps5StreamWorld *w, uint32_t paint_hash)
 bool ps5_stream_world_set_weather_hash(Ps5StreamWorld *w, uint32_t hash, uint32_t duration_ms)
 {
     if (!w || !w->has_script_hook || !w->active_in_gameplay || (!hash && duration_ms)) return false;
-    if (duration_ms > 120000u) duration_ms = 120000u;
+    if (duration_ms > 300000u) duration_ms = 300000u;
     uint64_t options = duration_ms ? ((uint64_t)duration_ms << 32) | 1u : 0;
     if (!send_script_cmd(w, STREAM_CMD_SET_WEATHER, hash, options)) return false;
     w->pinned_weather = duration_ms ? hash : 0;

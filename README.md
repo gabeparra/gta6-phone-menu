@@ -19,7 +19,7 @@ This is a free, unofficial mod. You'll need a jailbroken console with a payload 
 </p>
 
 <p align="center">
-  <a href="https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.3"><b>Download v0.3 (prerelease)</b></a> ·
+  <a href="https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.4"><b>Download v0.4</b></a> ·
   <a href="docs/gallery.md"><b>See all 50 screenshots</b></a> ·
   <a href="#quick-start"><b>Quick start</b></a> ·
   <a href="#build-from-source"><b>Build from source</b></a>
@@ -41,7 +41,7 @@ If you're volunteering, your setup is enough. Please wait for a build that match
 Use a copy of GTA VI you own and stay offline. Don't use the menu in multiplayer. Unauthorized software can violate [PlayStation's terms](https://www.playstation.com/en-us/legal/ps5-ssla/) and put your access to online services at risk. The menu comes without a warranty.
 
 1. Check your title ID and game update against the build above. Make a separate manual save before trying cheats or changing stats.
-2. Download `gta6-phone-menu.elf` from the [v0.3 prerelease](https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.3) or [build it yourself](#build-from-source). Send the ELF to your PS5's payload loader before or after launching GTA VI. For a loader on port `9021`, set `PS5_IP` to your console's address and run the following from the folder where you saved the ELF.
+2. Download `gta6-phone-menu.elf` from the [v0.4 release](https://github.com/gabeparra/gta6-phone-menu/releases/tag/v0.4) or [build it yourself](#build-from-source). Send the ELF to your PS5's payload loader before or after launching GTA VI. For a loader on port `9021`, set `PS5_IP` to your console's address and run the following from the folder where you saved the ELF.
 
    ```sh
    nc -w 3 "$PS5_IP" 9021 < gta6-phone-menu.elf
@@ -149,11 +149,11 @@ To read the embedded terms, run `readelf -p .license -p .gpl3 -p .notices build/
 <details>
 <summary><strong>HTTP controls and diagnostics</strong></summary>
 
-The menu listens on **TCP 9137** without authentication. Keep it on a trusted local network. Anyone who can reach the port can send commands. Logs also go to `/data/gta6-phone-menu/payload.log` and `klog`.
+The menu listens on **TCP 9137** on your local network. Turning on **Allow stream** generates a fresh 6-digit **Pairing PIN** shown in the phone menu and PS5 notification (never logged or returned by `/status`), and enforces the `X-GiftBridge-Pin` header (`401 Unauthorized` when missing or wrong) on stream catalog and trigger routes. Keep port `9137` on a trusted private network. Logs also go to `/data/gta6-phone-menu/payload.log` and `klog`.
 
 | Request | Result |
 | --- | --- |
-| `GET /status` | Version, attachment, gameplay, toggles, save settings, add-ons, `vehicle_count` and `vehicle_categories`. When `ui_conflict` is true, Phone Menu is on standby because another menu owns the UI. |
+| `GET /status` | Version, attachment, gameplay, `pin_required`, toggles, save settings, add-ons, `vehicle_count` and `vehicle_categories`. When `ui_conflict` is true, Phone Menu is on standby because another menu owns the UI. |
 | `GET /phone` | Page, selection, active jobs and Scaleform counters |
 | `GET /actions` | Load the core English and Portuguese action list after you turn on **Allow stream**. |
 | `POST /actions/<id>` | Request one core action with JSON. See [stream controls](docs/stream-effects.md) for cooldowns and recovery. |

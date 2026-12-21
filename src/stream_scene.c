@@ -48,9 +48,18 @@ static bool safe(const ScenePlayer *p)
     return p->dry && p->on_foot;
 }
 
-static void running(StreamEffects *s, uint64_t now, unsigned duration)
+uint32_t scene_duration_ms(const StreamEffects *s)
 {
-    uint32_t ms = s->scene.duration_override_ms ? s->scene.duration_override_ms : (uint32_t)duration * 1000u;
+    static const uint32_t defaults[FX_COUNT] = {
+        [FX_HURRICANE] = 15000u, [FX_METEORS] = 8000u, [FX_VORTEX] = 8000u,
+        [FX_WATER] = 10000u, [FX_DOG] = 12000u
+    };
+    return s->scene.duration_override_ms ? s->scene.duration_override_ms : defaults[s->active];
+}
+
+static void running(StreamEffects *s, uint64_t now)
+{
+    uint32_t ms = scene_duration_ms(s);
     s->phase = FX_RUNNING;
     s->scene.started = now;
     s->scene.deadline = now + ms;
@@ -63,12 +72,12 @@ static bool same_avatar(SceneAvatar a, SceneAvatar b)
     return a.model == b.model && a.appearance == b.appearance;
 }
 
-bool scene_begin(StreamEffects *s, StreamId id, uint64_t now, SceneAvatar target)
+bool scene_begin(StreamEffects *s, StreamId id, uint64_t now, SceneAvatar target, SceneOptions options)
 {
     const StreamWorld *w = s->world;
     ScenePlayer player = {0};
     if (!w || !w->player || !w->player(w->ctx, &player) || !player.actor) return false;
-    StreamScene scene = {.actor = player.actor, .started = now};
+    StreamScene scene = {.actor = player.actor, .started = now, .duration_override_ms = options.duration_ms};
     uint32_t next;
     switch (id) {
     case FX_HURRICANE:
@@ -86,6 +95,10 @@ bool scene_begin(StreamEffects *s, StreamId id, uint64_t now, SceneAvatar target
         break;
     case FX_METEORS:
     case FX_VORTEX:
+        if (id == FX_VORTEX) {
+            scene.initial.traffic.strength = options.strength;
+            scene.initial.traffic.radius = options.radius;
+        }
         if (!player.on_foot || !traffic_begin(&scene.initial.traffic, w, &player)) return false;
         break;
     default:
@@ -95,7 +108,7 @@ bool scene_begin(StreamEffects *s, StreamId id, uint64_t now, SceneAvatar target
     s->active = id;
     s->remote_scene = false;
     if (id == FX_METEORS || id == FX_VORTEX) {
-        running(s, now, 8);
+        running(s, now);
     } else {
         // Count the actual effect only after observation. Pending writes can
         // arrive after an early Clear, so keep watching through the apply window.
@@ -189,21 +202,21 @@ static bool advance(StreamEffects *s, const ScenePlayer *p, uint64_t now)
     case FX_HURRICANE: {
         uint32_t current, next;
         if (!w->weather(w->ctx, &current, &next) || !current || !next) return false;
-        if (waiting && current == w->storm && next == w->storm) running(s, now, 15);
+        if (waiting && current == w->storm && next == w->storm) running(s, now);
         return waiting || (current == w->storm && next == w->storm);
     }
     case FX_WATER: {
         float height;
         if (!w->water(w->ctx, a->initial.water.site, &height) || !isfinite(height)) return false;
         bool raised = fabsf(height - a->initial.water.target) <= tolerance;
-        if (waiting && raised) running(s, now, 10);
+        if (waiting && raised) running(s, now);
         return waiting || raised;
     }
     case FX_DOG: {
         SceneAvatar current;
         if (!safe(p) || !w->avatar(w->ctx, a->actor, &current)) return false;
         if (a->requested && same_avatar(current, a->target)) {
-            if (waiting) running(s, now, 12);
+            if (waiting) running(s, now);
             return true;
         }
         if (!waiting || !same_avatar(current, a->initial.avatar)) return false;
@@ -224,7 +237,8 @@ static bool advance(StreamEffects *s, const ScenePlayer *p, uint64_t now)
         if (now < traffic->next_frame) return true;
         traffic->next_frame = now + 16;
         float time = (float)(now - a->started) / 1000.0f;
-        if (!traffic_step(traffic, w, p, s->active, time)) return false;
+        float remaining = a->deadline > now ? (float)(a->deadline - now) / 1000.0f : 0.0f;
+        if (!traffic_step(traffic, w, p, s->active, time, remaining)) return false;
         traffic_draw(traffic, w, s->active, time);
         return true;
     }

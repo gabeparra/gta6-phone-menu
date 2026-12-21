@@ -1,8 +1,10 @@
 #include "stream_trigger.h"
+#include "stream_internal.h"
 #include "ps5_stream_world.h"
 #include "prop_builds.h"
 #include "teleports.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -333,6 +335,13 @@ static const char *parse_params_obj(const char *p, StreamTriggerReq *req)
             bool ok = false;
             p = parse_float_val(p, &req->param_scale, &ok);
             if (!ok || !(req->param_scale >= 0.1f && req->param_scale <= 1.0f)) return NULL;
+        } else if (!strcmp(key, "strength") || !strcmp(key, "radius")) {
+            bool ok = false;
+            float value = 0.0f;
+            p = parse_float_val(p, &value, &ok);
+            if (!ok || !isfinite(value)) return NULL;
+            if (!strcmp(key, "strength")) req->param_strength = value;
+            else req->param_radius = value;
         } else if (!strcmp(key, "count")) {
             bool ok = false;
             int count = 0;
@@ -534,6 +543,8 @@ bool stream_trigger_parse(const char *json, StreamTriggerReq *req)
         p = skip_ws(p);
         if (*p == '}') {
             p = skip_ws(p + 1);
+            req->param_strength = vortex_strength(req->param_strength);
+            req->param_radius = vortex_radius(req->param_radius);
             return *p == '\0' && req->action[0] != '\0';
         }
         if (*p != ',') return false;
@@ -699,7 +710,9 @@ size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, ui
     } else if (id != SP_COUNT && ops->power) {
         ok = dispatch_power(ops, id, &req, is_end);
     } else if (fx != FX_NONE) {
-        ok = stream_run_timed(s, fx, now, req.duration_ms, plane, plane_ctx);
+        SceneOptions options = {.duration_ms = req.duration_ms,
+                                .strength = req.param_strength, .radius = req.param_radius};
+        ok = stream_run_with_options(s, fx, now, options, plane, plane_ctx);
     } else if (shoutout) {
         ok = is_end || show_overlay(ops, &req, true);
     } else if (toggle || ascii_ieq(req.action, "floating_nametags") || ascii_ieq(req.action, "nametags")) {
@@ -725,7 +738,7 @@ size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, ui
     } else if (ascii_ieq(req.action, "weather")) {
         const char *wname = req.param_weather[0] ? req.param_weather : req.value;
         uint32_t wh = ps5_stream_weather_hash(wname);
-        uint32_t ms = req.duration_ms > 120000u ? 120000u : req.duration_ms;
+        uint32_t ms = req.duration_ms > 300000u ? 300000u : req.duration_ms;
         ok = (is_end || wh) && ops->set_weather && ops->set_weather(ops->ctx, is_end ? 0 : wh, is_end ? 0 : ms);
     } else if (ascii_ieq(req.action, "despawn_vehicle")) {
         ok = ops->despawn_vehicle && ops->despawn_vehicle(ops->ctx);
@@ -810,7 +823,7 @@ size_t stream_trigger_catalog_json(const StreamEffects *s, bool has_script_hook,
     static const struct { const char *id, *label, *pt, *params; bool need_script; } items[] = {
         {"hurricane", "Hurricane", "Furacao", "[]", true},
         {"meteor-traffic", "Meteors + traffic", "Meteoros e transito", "[]", true},
-        {"vortex", "Black hole", "Buraco negro", "[]", true},
+        {"vortex", "Black hole", "Buraco negro", "[\"strength\",\"radius\"]", true},
         {"plane", "Spawn Dodo", "Criar aviao Dodo", "[]", false},
         {"water", "Flood", "Inundar", "[]", false},
         {"dog", "Turn into a dog", "Vira cachorro", "[]", true},

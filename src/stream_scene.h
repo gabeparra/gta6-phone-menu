@@ -67,6 +67,7 @@ typedef struct {
     uint64_t cars[SCENE_CARS];
     bool controlled[SCENE_CARS];
     unsigned count;
+    float strength, radius;
 } SceneTraffic;
 
 typedef struct {

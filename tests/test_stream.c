@@ -27,6 +27,44 @@ static bool start(StreamId id, uint64_t now)
     return stream_run(&s, id, now, world_plane, &w);
 }
 
+static bool timed(StreamId id, uint64_t now, uint32_t ms)
+{
+    return stream_run_timed(&s, id, now, ms, world_plane, &w);
+}
+
+static unsigned pin_draws;
+
+static uint32_t draw_pin(uint32_t bound)
+{
+    static const uint32_t draws[] = {0, 0, 899999};
+    CHECK(bound == 900000 && pin_draws < sizeof(draws) / sizeof(draws[0]));
+    return draws[pin_draws++];
+}
+
+static void pairing(void)
+{
+    fresh();
+    const char empty[sizeof(s.pairing_pin)] = {0};
+    CHECK(!memcmp(s.pairing_pin, empty, sizeof(empty)));
+    s.pin_uniform = draw_pin;
+    CHECK(stream_set_remote(&s, true, 1) && !strcmp(s.pairing_pin, "100000"));
+    CHECK(stream_set_remote(&s, true, 2) && pin_draws == 1 && !strcmp(s.pairing_pin, "100000"));
+    CHECK(stream_set_remote(&s, false, 3) && !memcmp(s.pairing_pin, empty, sizeof(empty)));
+    // A repeated draw must not revive the previous pairing, even within a single tick.
+    CHECK(stream_set_remote(&s, true, 3) && pin_draws == 3 && !strcmp(s.pairing_pin, "999999"));
+    CHECK(stream_set_remote(&s, false, 4) && !memcmp(s.pairing_pin, empty, sizeof(empty)));
+
+    fresh();
+    char previous[sizeof(s.pairing_pin)] = "";
+    for (unsigned i = 0; i < 32; ++i) {
+        CHECK(stream_set_remote(&s, true, i));
+        CHECK(strlen(s.pairing_pin) == 6 && strspn(s.pairing_pin, "0123456789") == 6);
+        CHECK(s.pairing_pin[0] != '0' && strcmp(s.pairing_pin, previous));
+        memcpy(previous, s.pairing_pin, sizeof(previous));
+        CHECK(stream_set_remote(&s, false, i) && !memcmp(s.pairing_pin, empty, sizeof(empty)));
+    }
+}
+
 static void discovery(void)
 {
     char json[1024];
@@ -69,6 +107,7 @@ static void discovery(void)
     stream_tick(&s, 5);
     CHECK(stream_set_remote(&s, false, 10) && !s.remote && s.phase == FX_RESTORING);
     CHECK(!stream_set_remote(&s, true, 11) && !stream_bind(&s, NULL));
+    CHECK(!s.remote && !s.pairing_pin[0]);
     CHECK(!start(FX_PLANE, 30000));
     CHECK(stream_status_json(&s, json, 224) && strstr(json, "\"unconfirmed\":true"));
     stream_tick(&s, 510);
@@ -276,11 +315,14 @@ static void traffic(StreamId id)
     // Check visuals independently from car control.
     SceneTraffic t = {0};
     CHECK(traffic_begin(&t, &w.host, &w.player));
+    CHECK(t.strength == 1.0f && t.radius == 26.0f);
     traffic_draw(&t, &w.host, id, 0.3f);
     CHECK(w.lights >= 8 && w.moves == 0);
     unsigned previous = w.lights;
-    CHECK(traffic_step(&t, &w.host, &w.player, id, 0.5f));
+    CHECK(traffic_step(&t, &w.host, &w.player, id, 0.5f, 7.5f));
     CHECK(w.moves == 6 && w.lights == previous);
+    CHECK(traffic_step(&t, &w.host, &w.player, id, 31.0f, -1.0f));
+    CHECK(!w.velocities[4].x && !w.velocities[4].y && !w.velocities[4].z);
     traffic_end(&t, &w.host);
     CHECK(world_restored(&w));
 
@@ -326,6 +368,144 @@ static void traffic(StreamId id)
     CHECK(start(id, 0));
     stream_tick(&s, 100);
     CHECK(!s.active && world_restored(&w) && !w.moves && !w.lights);
+}
+
+static void long_scenes(uint32_t ms)
+{
+    fresh();
+    CHECK(timed(FX_HURRICANE, 100, ms) && s.phase == FX_STARTING);
+    stream_tick(&s, 200);
+    CHECK(s.phase == FX_RUNNING && s.seconds == ms / 1000 && s.scene.deadline == 200 + ms);
+    stream_tick(&s, 15200);
+    CHECK(w.current == w.host.storm && s.seconds == ms / 1000 - 15);
+    stream_tick(&s, 200 + ms - 1);
+    CHECK(w.weather_writes == 1 && s.seconds == 1 && s.phase == FX_RUNNING);
+    stream_tick(&s, 200 + ms);
+    CHECK(s.phase == FX_RESTORING && w.weather_writes == 2 && w.current == 1);
+    stream_tick(&s, 700 + ms);
+    CHECK(s.phase == FX_IDLE && world_restored(&w));
+
+    fresh();
+    CHECK(timed(FX_VORTEX, 100, ms) && s.scene.deadline == 100 + ms);
+    for (unsigned elapsed = 20; elapsed < ms; elapsed += 20) {
+        world_advance(&w, 0.02f);
+        stream_tick(&s, 100 + elapsed);
+        if (elapsed == 200 || elapsed == 15000 || elapsed == 29000 || elapsed >= ms - 1000) {
+            CHECK(s.phase == FX_RUNNING && w.controlled[4] && w.moves == SCENE_CARS * (elapsed / 20));
+            // Signed tangential speed detects reversed motion even if the host accepts it.
+            ScenePoint pos = w.cars[4].position, v = w.velocities[4];
+            float dx = s.scene.initial.traffic.center.x - pos.x;
+            float dy = s.scene.initial.traffic.center.y - pos.y;
+            float tangent = (dx * v.y - dy * v.x) / hypotf(dx, dy);
+            float expected = elapsed == 200 ? 3.2f : elapsed <= ms - 1000 ? 8.0f : 8.0f * (ms - elapsed) / 1000;
+            CHECK(tangent > 0 && fabsf(tangent - expected) < 0.001f && isfinite(v.z));
+        }
+    }
+    stream_tick(&s, 100 + ms);
+    CHECK(!s.active && w.searches == 1 && w.released == SCENE_CARS && world_restored(&w));
+
+    fresh();
+    CHECK(timed(FX_METEORS, 0, ms));
+    stream_tick(&s, 15000);
+    CHECK(w.controlled[4] && w.velocities[4].z >= 6.5f && w.velocities[4].z <= 9.5f);
+    stream_tick(&s, ms - 1000);
+    CHECK(w.velocities[4].z >= 6.5f && w.velocities[4].z <= 9.5f);
+    stream_tick(&s, ms - 500);
+    CHECK(w.velocities[4].z >= 3.25f && w.velocities[4].z <= 4.75f);
+    stream_tick(&s, ms);
+    CHECK(!s.active && world_restored(&w));
+}
+
+static void duration_limits(void)
+{
+    fresh();
+    CHECK(timed(FX_VORTEX, 0, 1) && s.scene.deadline == 2000 && s.seconds == 2);
+    CHECK(timed(FX_VORTEX, 100, 1) && s.scene.deadline == 3000 && s.seconds == 3);
+    CHECK(!timed(FX_VORTEX, 3000, 5000));
+    stream_tick(&s, 3000);
+    CHECK(!s.active && world_restored(&w));
+
+    fresh();
+    CHECK(timed(FX_VORTEX, 0, UINT32_MAX) && s.seconds == 300 && s.scene.deadline == 300000);
+    stream_tick(&s, 15000);
+    CHECK(timed(FX_VORTEX, 15000, UINT32_MAX) && s.scene.deadline == 420000 && s.seconds == 405);
+    CHECK(timed(FX_VORTEX, 15000, 120000) && s.seconds == 525);
+    CHECK(timed(FX_VORTEX, 15000, 120000) && s.seconds == 600);
+    CHECK(timed(FX_VORTEX, 15000, 1000) && s.seconds == 600 && s.scene.deadline == 615000);
+    stream_tick(&s, 614500);
+    CHECK(w.searches == 1 && w.controlled[4] && w.velocities[4].y == 4.0f);
+    stream_tick(&s, 615000);
+    CHECK(!s.active && world_restored(&w));
+
+    fresh();
+    CHECK(timed(FX_HURRICANE, 0, 0));
+    CHECK(timed(FX_HURRICANE, 10, 5000) && s.scene.duration_override_ms == 20000);
+    for (int i = 0; i < 5; ++i) CHECK(timed(FX_HURRICANE, 20, UINT32_MAX));
+    CHECK(s.phase == FX_STARTING && s.scene.deadline == 1500 && s.scene.duration_override_ms == 600000);
+    stream_tick(&s, 100);
+    CHECK(s.seconds == 600 && s.scene.deadline == 600100 && w.weather_writes == 1);
+    stream_tick(&s, 600100);
+    stream_tick(&s, 600600);
+    CHECK(!s.active && world_restored(&w));
+}
+
+static void vortex_options(void)
+{
+    StreamTriggerReq req;
+    CHECK(stream_trigger_parse("{\"action\":\"vortex\"}", &req));
+    CHECK(req.param_strength == 1.0f && req.param_radius == 26.0f);
+    CHECK(stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"strength\":0,\"radius\":0}}", &req));
+    CHECK(req.param_strength == 1.0f && req.param_radius == 26.0f);
+    CHECK(stream_trigger_parse("{\"params\":{\"strength\":1.75,\"radius\":4.25e1},\"action\":\"vortex\"}", &req));
+    CHECK(req.param_strength == 1.75f && req.param_radius == 42.5f);
+    CHECK(stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"strength\":0.1,\"radius\":-5}}", &req));
+    CHECK(req.param_strength == 0.25f && req.param_radius == 10.0f);
+    CHECK(stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"strength\":5,\"radius\":100}}", &req));
+    CHECK(req.param_strength == 3.0f && req.param_radius == 80.0f);
+    CHECK(!stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"strength\":1e99}}", &req));
+    CHECK(!stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"radius\":-1e99}}", &req));
+    CHECK(!stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"strength\":\"3\"}}", &req));
+    CHECK(!stream_trigger_parse("{\"action\":\"vortex\",\"params\":{\"radius\":null}}", &req));
+
+    fresh();
+    w.cars[4].position.x = 23;
+    SceneTraffic t = {0};
+    CHECK(traffic_begin(&t, &w.host, &w.player));
+    CHECK(traffic_step(&t, &w.host, &w.player, FX_VORTEX, 1, 7));
+    ScenePoint base = w.velocities[4];
+    CHECK(base.x < 0 && base.y < 0 && base.z > 0);
+    traffic_end(&t, &w.host);
+    t = (SceneTraffic){.strength = 2};
+    CHECK(traffic_begin(&t, &w.host, &w.player) && t.radius == 26);
+    CHECK(traffic_step(&t, &w.host, &w.player, FX_VORTEX, 1, 7));
+    ScenePoint strong = w.velocities[4];
+    CHECK(strong.x == 2 * base.x && strong.y == 2 * base.y && strong.z == 2 * base.z);
+    traffic_end(&t, &w.host);
+
+    fresh();
+    for (unsigned i = 0; i < TEST_CARS; ++i) w.cars[i].position.x = 200;
+    w.cars[4].position.x = 95; // Exactly 80 m from the center.
+    CHECK(!start(FX_VORTEX, 0));
+    CHECK(stream_set_remote(&s, true, 0));
+    StreamTriggerOps ops = {0};
+    char out[128];
+    CHECK(stream_trigger_dispatch(&s, &ops, 0, NULL, NULL,
+        "{\"action\":\"vortex\",\"params\":{\"strength\":3,\"radius\":80}}", out, sizeof(out)));
+    CHECK(s.seconds == 8 && s.remote_scene && s.scene.initial.traffic.count == 1);
+    stream_tick(&s, 1000);
+    ScenePoint v = w.velocities[4];
+    CHECK(v.x < 0 && v.y < 0 && v.z > 0 && fabsf(hypotf(hypotf(v.x, v.y), v.z) - 50.0f) < 0.001f);
+    CHECK(stream_trigger_dispatch(&s, &ops, 1000, NULL, NULL,
+        "{\"action\":\"vortex\",\"durationMs\":30000}", out, sizeof(out)));
+    CHECK(s.scene.initial.traffic.strength == 3 && s.scene.initial.traffic.radius == 80 && s.seconds == 37);
+    w.cars[4].grounded = false;
+    w.cars[4].speed = 50;
+    w.cars[4].position.x = 155;
+    stream_tick(&s, 15000);
+    CHECK(w.controlled[4] && w.velocities[4].x < 0 && w.searches == 2);
+    w.cars[4].position.x += 0.1f;
+    stream_tick(&s, 15020);
+    CHECK(!s.active && world_restored(&w));
 }
 
 typedef struct {
@@ -443,6 +623,7 @@ static void overlays(void)
 
 int main(void)
 {
+    pairing();
     discovery();
     overlays();
     hurricane();
@@ -450,6 +631,10 @@ int main(void)
     dog();
     traffic(FX_METEORS);
     traffic(FX_VORTEX);
+    long_scenes(30000);
+    long_scenes(300000);
+    duration_limits();
+    vortex_options();
     printf("test_stream: PASS (%u checks, local timing, discovery, overlays, cancellation, restoration, traffic)\n", checks);
     return 0;
 }

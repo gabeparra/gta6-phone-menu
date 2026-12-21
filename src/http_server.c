@@ -134,8 +134,47 @@ static bool valid_command(const char *cmd, long value)
            (value == 0 || value == 1);
 }
 
-// Stream actions come from a desktop client. Don't accept a web page's form submission.
-// This is not authentication. The listener belongs on a trusted local network only.
+static bool pin_matches(const char *required, const char *value, size_t len)
+{
+    if (len != 6 || strlen(required) != len) return false;
+    // Accumulate every byte even when the first digit differs.
+    volatile unsigned diff = 0;
+    for (size_t i = 0; i < len; ++i)
+        diff |= (unsigned char)required[i] ^ (unsigned char)value[i];
+    return diff == 0;
+}
+
+static bool valid_pin_header(const char *headers, const char *required)
+{
+    static const char pin_header[] = "X-GiftBridge-Pin:";
+    static const char auth_header[] = "Authorization:";
+    const char *value = NULL;
+    size_t len = 0;
+    for (const char *p = headers; *p && *p != '\r' && *p != '\n'; ) {
+        const char *eol = strchr(p, '\n');
+        if (!eol) return false;
+        bool auth = !strncasecmp(p, auth_header, sizeof(auth_header) - 1);
+        if (auth || !strncasecmp(p, pin_header, sizeof(pin_header) - 1)) {
+            if (value) return false; // Reject duplicate or conflicting credentials.
+            value = p + (auth ? sizeof(auth_header) : sizeof(pin_header)) - 1;
+            value += strspn(value, " \t");
+            if (auth) {
+                if (strncasecmp(value, "Bearer", 6) || (value[6] != ' ' && value[6] != '\t'))
+                    return false;
+                value += 6;
+                value += strspn(value, " \t");
+            }
+            const char *end = eol;
+            if (end > value && end[-1] == '\r') --end;
+            while (end > value && (end[-1] == ' ' || end[-1] == '\t')) --end;
+            len = (size_t)(end - value);
+        }
+        p = eol + 1;
+    }
+    return value && pin_matches(required, value, len);
+}
+
+// Keep the desktop client's JSON and browser-origin checks even after pairing.
 static bool desktop_json(const char *headers)
 {
     bool json = false;
@@ -199,6 +238,26 @@ static void handle_request(PhoneHttp *http, char *line, const char *headers, con
         return;
     }
 
+    bool pin_required = http->required_pin && http->required_pin[0];
+    bool status = !strcmp(method, "GET") && !strcmp(path, "/status");
+    bool public_route = status;
+#ifdef PHONE_DEBUG_HTTP
+    // Only the QA snapshot is public. Debug subroutes can change state.
+    public_route = public_route || (!strcmp(method, "GET") && !strcmp(path, "/debug"));
+#endif
+    if (pin_required && !public_route && !valid_pin_header(headers, http->required_pin)) {
+        const char *msg = "{\"error\":\"pin required or invalid\",\"pin_required\":true}\n";
+        send_body(http, "401 Unauthorized", "application/json", msg, strlen(msg));
+        return;
+    }
+    if (status) {
+        size_t n = http->status_cb
+                       ? http->status_cb(http->ctx, body, sizeof(body))
+                       : (size_t)snprintf(body, sizeof(body), "{\"ok\":true,\"pin_required\":%s}\n",
+                                          pin_required ? "true" : "false");
+        send_body(http, "200 OK", "application/json", body, n);
+        return;
+    }
     if (!strcmp(method, "GET") && !strcmp(path, "/trigger/actions") && http->trigger_catalog_cb) {
         size_t n = http->trigger_catalog_cb(http->ctx, body, sizeof(body));
         if (n && n < sizeof(body)) {
@@ -243,13 +302,6 @@ static void handle_request(PhoneHttp *http, char *line, const char *headers, con
         return;
     }
 
-    if (!strcmp(method, "GET") && !strcmp(path, "/status")) {
-        size_t n = http->status_cb
-                       ? http->status_cb(http->ctx, body, sizeof(body))
-                       : (size_t)snprintf(body, sizeof(body), "{\"ok\":true}\n");
-        send_body(http, "200 OK", "application/json", body, n);
-        return;
-    }
     if (!strcmp(method, "GET") && !strcmp(path, "/phone")) {
         size_t n = http->phone_cb
                        ? http->phone_cb(http->ctx, body, sizeof(body))

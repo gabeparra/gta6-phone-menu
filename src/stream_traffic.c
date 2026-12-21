@@ -1,6 +1,16 @@
 #include "stream_internal.h"
 #include <math.h>
 
+float vortex_strength(float value)
+{
+    return !isfinite(value) || value == 0.0f ? 1.0f : fminf(3.0f, fmaxf(0.25f, value));
+}
+
+float vortex_radius(float value)
+{
+    return !isfinite(value) || value == 0.0f ? 26.0f : fminf(80.0f, fmaxf(10.0f, value));
+}
+
 static bool finite_point(ScenePoint p)
 {
     return isfinite(p.x) && isfinite(p.y) && isfinite(p.z);
@@ -13,7 +23,7 @@ static float squared_distance(ScenePoint a, ScenePoint b)
 }
 
 static bool eligible(const StreamWorld *w, const SceneTraffic *t, uint64_t id,
-                     ScenePoint player, bool captured, ScenePoint *position)
+                     ScenePoint player, bool captured, float max_r, ScenePoint *position)
 {
     SceneVehicle car = {0};
     if (!id || !w->vehicle(w->ctx, id, &car) || car.id != id ||
@@ -22,7 +32,6 @@ static bool eligible(const StreamWorld *w, const SceneTraffic *t, uint64_t id,
     if (!captured && (!car.grounded || car.speed > 25.0f)) return false;
     if (captured && car.speed > 55.0f) return false;
     *position = car.position;
-    float max_r = captured ? 45.0f : 26.0f;
     float max_dz = captured ? 25.0f : 4.0f;
     return finite_point(car.position) && fabsf(car.position.z - t->origin.z) < max_dz &&
            squared_distance(car.position, t->center) <= max_r * max_r &&
@@ -35,6 +44,8 @@ bool traffic_begin(SceneTraffic *t, const StreamWorld *w, const ScenePlayer *p)
     if (!finite_point(p->position) || !finite_point(p->forward)) return false;
     float length = hypotf(p->forward.x, p->forward.y);
     if (!isfinite(length) || length < 0.5f) return false;
+    t->strength = vortex_strength(t->strength);
+    t->radius = vortex_radius(t->radius);
     t->origin = p->position;
     t->forward = (ScenePoint){p->forward.x / length, p->forward.y / length, 0};
     t->center = (ScenePoint){t->origin.x + 15 * t->forward.x, t->origin.y + 15 * t->forward.y,
@@ -45,10 +56,11 @@ bool traffic_begin(SceneTraffic *t, const StreamWorld *w, const ScenePlayer *p)
         count = w->vehicles(w->ctx, ids, 64);
         if (count > 64) return false;
     } else {
-        const float shift[] = {0, -9, 9};
+        float spacing = 9.0f * t->radius / 26.0f;
+        const float shift[] = {0, -spacing, spacing};
         for (int i = 0; i < 9; ++i) {
             ScenePoint site = {t->center.x + shift[i / 3], t->center.y + shift[i % 3], t->origin.z};
-            ids[count++] = w->nearest(w->ctx, site, 10);
+            ids[count++] = w->nearest(w->ctx, site, t->radius);
         }
     }
     for (size_t i = 0; i < count && t->count < SCENE_CARS; ++i) {
@@ -56,7 +68,8 @@ bool traffic_begin(SceneTraffic *t, const StreamWorld *w, const ScenePlayer *p)
         while (j < t->count && t->cars[j] != ids[i]) ++j;
         if (j < t->count) continue;
         ScenePoint pos;
-        if (eligible(w, t, ids[i], t->origin, false, &pos) && squared_distance(pos, t->center) >= 0.01f)
+        if (eligible(w, t, ids[i], t->origin, false, t->radius, &pos) &&
+            squared_distance(pos, t->center) >= 0.01f)
             t->cars[t->count++] = ids[i];
     }
     return t->count > 0;
@@ -80,9 +93,10 @@ void traffic_draw(const SceneTraffic *t, const StreamWorld *w, StreamId id, floa
             }
         }
     } else {
+        float ring = 3.0f * fminf(2.0f, fmaxf(0.6f, t->radius / 26.0f));
         for (int i = 0; i < 8; ++i) {
             float angle = time * 3 + i * 0.78539816f;
-            ScenePoint point = {t->center.x + 3 * cosf(angle), t->center.y + 3 * sinf(angle),
+            ScenePoint point = {t->center.x + ring * cosf(angle), t->center.y + ring * sinf(angle),
                                 t->center.z + sinf(angle * 2)};
             w->light(w->ctx, point, i % 4 ? 0x843cff : 0xe3caff, 4.0f);
         }
@@ -97,14 +111,16 @@ static void release(SceneTraffic *t, const StreamWorld *w, unsigned i)
 }
 
 bool traffic_step(SceneTraffic *t, const StreamWorld *w, const ScenePlayer *p,
-                  StreamId id, float time)
+                  StreamId id, float time, float remaining)
 {
     if (!finite_point(p->position) || squared_distance(p->position, t->origin) > 100) return false;
-    float fade = fminf(1.0f, fminf(time * 2, 8 - time));
+    float fade = fmaxf(0.0f, fminf(1.0f, fminf(time * 2.0f, remaining)));
+    float tether = id == FX_VORTEX ? fmaxf(45.0f, t->radius * 1.75f) : 45.0f;
     bool moved = false;
     for (unsigned i = 0; i < t->count; ++i) {
         ScenePoint pos;
-        if (!eligible(w, t, t->cars[i], p->position, t->controlled[i], &pos)) {
+        bool captured = t->controlled[i];
+        if (!eligible(w, t, t->cars[i], p->position, captured, captured ? tether : t->radius, &pos)) {
             release(t, w, i);
             continue;
         }
@@ -127,11 +143,18 @@ bool traffic_step(SceneTraffic *t, const StreamWorld *w, const ScenePlayer *p,
             vz = (pos.z < t->origin.z + 7.5f)
                      ? (6.5f + 3.0f * fabsf(sinf(time * 4.5f + (float)i)))
                      : -4.0f;
+        } else {
+            // Leave headroom below the 55 m/s release threshold without changing direction.
+            float speed = sqrtf(inward * inward + sideways * sideways + vz * vz);
+            float scale = fminf(t->strength, 50.0f / speed);
+            inward *= scale;
+            sideways *= scale;
+            vz *= scale;
         }
         ScenePoint velocity = {fade * (dx * inward - dy * sideways),
                                fade * (dy * inward + dx * sideways),
                                fade * vz};
-        if (!w->motion(w->ctx, t->cars[i], velocity)) {
+        if (!finite_point(velocity) || !w->motion(w->ctx, t->cars[i], velocity)) {
             release(t, w, i);
             continue;
         }

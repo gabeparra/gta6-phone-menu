@@ -27,6 +27,11 @@ typedef enum { FX_IDLE, FX_STARTING, FX_RUNNING, FX_RESTORING } StreamPhase;
 typedef struct {
     bool remote, remote_scene;
     bool allow_remote_props, allow_remote_teleports;
+    char pairing_pin[8]; // Empty unless remote access is enabled.
+    uint16_t last_pin_prefix;
+#ifndef __PROSPERO__
+    uint32_t (*pin_uniform)(uint32_t bound); // Optional deterministic draws for host tests.
+#endif
     uint32_t supported;
     StreamId active;
     StreamPhase phase;

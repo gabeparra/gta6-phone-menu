@@ -159,6 +159,109 @@ static size_t too_big(void *ctx, char *out, size_t cap)
     return cap;
 }
 
+static size_t record_request(void *ctx, const char *arg, char *out, size_t cap)
+{
+    (void)arg;
+    ++((Command *)ctx)->calls;
+    return (size_t)snprintf(out, cap, "{\"ok\":true}\n");
+}
+
+static size_t record_catalog(void *ctx, char *out, size_t cap)
+{
+    return record_request(ctx, "", out, cap);
+}
+
+static void expect_unauthorized(PhoneHttp *srv, const char *req)
+{
+    char resp[1024];
+    http_exchange(srv, req, resp, sizeof(resp));
+    const char *body = strstr(resp, "\r\n\r\n");
+    EXPECT(strstr(resp, "HTTP/1.1 401 Unauthorized\r\n") && strstr(resp, "Content-Type: application/json\r\n") &&
+           body && !strcmp(body + 4, "{\"error\":\"pin required or invalid\",\"pin_required\":true}\n"),
+           "expected PIN challenge for %s, got %s", req, resp);
+}
+
+static void test_pairing(void)
+{
+    PhoneHttp srv = PHONE_HTTP_CLOSED;
+    Command cmd = {0};
+    srv.ctx = &cmd;
+    srv.required_pin = "482917";
+    srv.cmd_cb = record_command;
+    srv.stream_cb = srv.trigger_cb = record_request;
+    srv.trigger_catalog_cb = record_catalog;
+    srv.debug_cb = record_request;
+    EXPECT(phone_http_open(&srv, INADDR_LOOPBACK, 0), "open pairing server");
+    if (srv.listener < 0) return;
+
+    char req[512], resp[1024];
+    http_exchange(&srv, "GET /status HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "200 OK") && strstr(resp, "\"pin_required\":true") &&
+           !strstr(resp, srv.required_pin) && !strstr(resp, "debug_pin"), "public status without PIN");
+
+    const char *routes[] = {
+        "POST /trigger", "GET /trigger/actions", "GET /actions", "POST /actions/hurricane",
+        "PUT /phone/vehicle/1", "PUT /shutdown"
+    };
+    const char *credentials[] = {
+        "", "X-GiftBridge-Pin: 482916\r\n", "Authorization: Bearer 582917\r\n",
+        "x-GiFtBrIdGe-pIn:\t 482917 \t\r\n", "aUtHoRiZaTiOn:  bEaReR  482917  \r\n"
+    };
+    for (size_t r = 0; r < sizeof(routes) / sizeof(*routes); ++r) {
+        for (size_t i = 0; i < sizeof(credentials) / sizeof(*credentials); ++i) {
+            int before = cmd.calls;
+            snprintf(req, sizeof(req), "%s HTTP/1.1\r\nContent-Type: application/json\r\n%s"
+                     "Content-Length: 2\r\n\r\n{}", routes[r], credentials[i]);
+            if (i < 3) {
+                expect_unauthorized(&srv, req);
+                EXPECT(cmd.calls == before && !srv.shutdown_requested, "no dispatch for %s", routes[r]);
+            } else {
+                http_exchange(&srv, req, resp, sizeof(resp));
+                bool shutdown = !strcmp(routes[r], "PUT /shutdown");
+                EXPECT(strstr(resp, "200 OK") && cmd.calls == before + !shutdown &&
+                       srv.shutdown_requested == shutdown, "valid header %zu for %s: %s", i, routes[r], resp);
+                srv.shutdown_requested = false;
+            }
+        }
+    }
+    const char *invalid[] = {
+        "X-GiftBridge-Pin:", "X-GiftBridge-Pin: 48291", "X-GiftBridge-Pin: 4829170",
+        "X-GiftBridge-Pin: 482917 extra", "X-GiftBridge-Pin: 482 917", "Other: X-GiftBridge-Pin: 482917",
+        "Authorization: 482917", "Authorization: Basic 482917", "Authorization: Bearer482917",
+        "Authorization: Bearer 482917x", "X-GiftBridge-Pin: 482917\r\nX-GiftBridge-Pin: 000000",
+        "Authorization: Bearer 000000\r\nX-GiftBridge-Pin: 482917"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        snprintf(req, sizeof(req), "PUT /shutdown HTTP/1.1\r\n%s\r\n\r\n", invalid[i]);
+        expect_unauthorized(&srv, req);
+    }
+    expect_unauthorized(&srv, "PUT /shutdown HTTP/1.1\r\nContent-Length: 26\r\n\r\nX-GiftBridge-Pin: 482917\r\n");
+    EXPECT(!srv.shutdown_requested, "invalid headers cannot shut down the server");
+    expect_unauthorized(&srv, "POST /phone/vehicle/1 HTTP/1.1\r\n\r\n");
+    expect_unauthorized(&srv, "PUT /phone/cmd/open/1 HTTP/1.1\r\n\r\n");
+    expect_unauthorized(&srv, "POST /stats/max HTTP/1.1\r\n\r\n");
+    expect_unauthorized(&srv, "GET /log HTTP/1.1\r\n\r\n");
+    expect_unauthorized(&srv, "GET /debug/allow HTTP/1.1\r\n\r\n");
+#ifdef PHONE_DEBUG_HTTP
+    http_exchange(&srv, "GET /debug HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "200 OK"), "public debug snapshot for QA");
+#else
+    http_exchange(&srv, "GET /debug HTTP/1.1\r\nX-GiftBridge-Pin: 482917\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "404 Not Found"), "no debug route in release");
+#endif
+    http_exchange(&srv, "POST /trigger HTTP/1.1\r\nX-GiftBridge-Pin: 482917\r\n"
+                  "Content-Type: application/json\r\nOrigin: null\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "403 Forbidden"), "pairing preserves browser-origin rejection");
+    http_exchange(&srv, "PUT /phone/vehicle/1 HTTP/1.0\nX-GiftBridge-Pin:482917\n\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "200 OK") && !strcmp(cmd.name, "vehicle") && cmd.value == 1, "LF-only PIN");
+    srv.required_pin = "";
+    http_exchange(&srv, "GET /status HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "200 OK") && strstr(resp, "\"pin_required\":false"), "unpaired status");
+    http_exchange(&srv, "PUT /shutdown HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    EXPECT(strstr(resp, "200 OK") && srv.shutdown_requested, "reload when streaming is off");
+    phone_http_close(&srv);
+}
+
 static void test_commands(void)
 {
     PhoneHttp srv = PHONE_HTTP_CLOSED;
@@ -454,6 +557,7 @@ static void test_trigger_route(void)
 
 int main(void)
 {
+    test_pairing();
     test_stream_routes();
     test_trigger_route();
     test_http_endpoints();

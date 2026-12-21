@@ -1,6 +1,10 @@
+#if !defined(__PROSPERO__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include "stream_internal.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 bool stream_available(const StreamEffects *s, StreamId id)
@@ -47,7 +51,8 @@ size_t stream_status_json(const StreamEffects *s, char *out, size_t cap)
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
-bool stream_run(StreamEffects *s, StreamId id, uint64_t now, StreamPlaneFn plane, void *ctx)
+bool stream_run_with_options(StreamEffects *s, StreamId id, uint64_t now, SceneOptions options,
+                             StreamPlaneFn plane, void *ctx)
 {
     if (!stream_available(s, id)) return false;
     if (id == FX_CLEAR) {
@@ -56,22 +61,50 @@ bool stream_run(StreamEffects *s, StreamId id, uint64_t now, StreamPlaneFn plane
         scene_finish(s, now);
         return !s->world || !s->world->clear_powers || cleared;
     }
+    uint32_t ms = options.duration_ms;
+    if (s->active == id && ms && (s->phase == FX_RUNNING || s->phase == FX_STARTING)) {
+        if (id == FX_DOG && s->scene.target.model != s->world->dog.model) return false;
+        if (now < s->scene.started || now >= s->scene.deadline) return false;
+        // Boost the existing scene without recapturing cars or changing their orbit.
+        uint32_t add = ms < 1000u ? 1000u : (ms > 120000u ? 120000u : ms);
+        uint64_t remaining = s->phase == FX_RUNNING ? s->scene.deadline - now : scene_duration_ms(s);
+        uint32_t next = remaining + add > 600000u ? 600000u : (uint32_t)remaining + add;
+        if (s->phase == FX_RUNNING) {
+            s->scene.deadline = now + next;
+            s->seconds = (next + 999u) / 1000u;
+        } else {
+            s->scene.duration_override_ms = next;
+        }
+        return true;
+    }
     if (s->active || now < s->next_request_ms) return false;
     if (id == FX_PLANE) {
         if (now < s->next_plane_ms || !plane || !plane(ctx)) return false;
         s->next_plane_ms = now + 30000;
-    } else if (!scene_begin(s, id, now, s->world->dog)) {
-        return false;
+    } else {
+        if (ms) options.duration_ms = ms < 2000u ? 2000u : (ms > 300000u ? 300000u : ms);
+        if (!scene_begin(s, id, now, s->world->dog, options)) return false;
     }
     s->next_request_ms = now + 1000;
     return true;
 }
 
+bool stream_run_timed(StreamEffects *s, StreamId id, uint64_t now, uint32_t duration_ms,
+                      StreamPlaneFn plane, void *ctx)
+{
+    return stream_run_with_options(s, id, now, (SceneOptions){.duration_ms = duration_ms}, plane, ctx);
+}
+
+bool stream_run(StreamEffects *s, StreamId id, uint64_t now, StreamPlaneFn plane, void *ctx)
+{
+    return stream_run_timed(s, id, now, 0, plane, ctx);
+}
+
 bool stream_start_avatar(StreamEffects *s, SceneAvatar target, uint64_t now, uint32_t ms)
 {
+    SceneOptions options = {.duration_ms = ms > 120000u ? 120000u : ms};
     if (!stream_available(s, FX_DOG) || s->active || now < s->next_request_ms || !ms ||
-        !scene_begin(s, FX_DOG, now, target)) return false;
-    s->scene.duration_override_ms = ms > 120000u ? 120000u : ms;
+        !scene_begin(s, FX_DOG, now, target, options)) return false;
     s->next_request_ms = now + 1000;
     return true;
 }
@@ -83,44 +116,28 @@ bool stream_restore_avatar(StreamEffects *s, uint64_t now)
     return true;
 }
 
-bool stream_run_timed(StreamEffects *s, StreamId id, uint64_t now, uint32_t duration_ms,
-                      StreamPlaneFn plane, void *ctx)
+static void generate_pairing_pin(StreamEffects *s)
 {
-    if (!stream_available(s, id)) return false;
-    if (id == FX_DOG && s->active == FX_DOG && s->scene.target.model != s->world->dog.model)
-        return false;
-    if (id != FX_PLANE && id != FX_CLEAR && s->active == id &&
-        (s->phase == FX_RUNNING || s->phase == FX_STARTING) && duration_ms > 0u) {
-        uint32_t add = duration_ms < 1000u ? 1000u : (duration_ms > 30000u ? 30000u : duration_ms);
-        uint64_t cap = now + 120000u;
-        if (s->phase == FX_RUNNING) {
-            uint64_t next = s->scene.deadline + add;
-            s->scene.deadline = next > cap ? cap : next;
-            s->seconds = (unsigned)((s->scene.deadline - now + 999u) / 1000u);
-        } else {
-            uint32_t cur = s->scene.duration_override_ms ? s->scene.duration_override_ms : 12000u;
-            uint32_t next = cur + add;
-            s->scene.duration_override_ms = next > 120000u ? 120000u : next;
-        }
-        return true;
-    }
-    if (!stream_run(s, id, now, plane, ctx)) return false;
-    if (id != FX_PLANE && id != FX_CLEAR && duration_ms > 0u) {
-        uint32_t clamped = duration_ms < 2000u ? 2000u : (duration_ms > 60000u ? 60000u : duration_ms);
-        s->scene.duration_override_ms = clamped;
-        if (s->phase == FX_RUNNING) {
-            s->scene.deadline = now + clamped;
-            s->seconds = (unsigned)((clamped + 999u) / 1000u);
-        }
-    }
-    return true;
+    // Reject consecutive repeats without keeping a complete PIN while disabled.
+    unsigned pin;
+    do {
+#ifdef __PROSPERO__
+        pin = 100000u + arc4random_uniform(900000u);
+#else
+        pin = 100000u + (s->pin_uniform ? s->pin_uniform : arc4random_uniform)(900000u);
+#endif
+    } while (pin / 1000u == s->last_pin_prefix);
+    s->last_pin_prefix = (uint16_t)(pin / 1000u);
+    snprintf(s->pairing_pin, sizeof(s->pairing_pin), "%06u", pin);
 }
 
 bool stream_set_remote(StreamEffects *s, bool enabled, uint64_t now)
 {
     if (enabled && s->phase == FX_RESTORING) return false;
+    if (enabled && !s->remote) generate_pairing_pin(s);
     s->remote = enabled;
     if (!enabled) {
+        memset(s->pairing_pin, 0, sizeof(s->pairing_pin));
         s->allow_remote_props = s->allow_remote_teleports = false;
         // Access and Emergency Stop are separate controls. A local scene
         // and local powers must survive a change to network access.

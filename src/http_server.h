@@ -25,6 +25,8 @@ typedef struct {
 
     const char *log_ring;
     size_t log_ring_len;
+    // Borrowed live PIN buffer. NULL or an empty string disables pairing.
+    const char *required_pin;
 
     size_t (*status_cb)(void *ctx, char *out, size_t cap);
     size_t (*phone_cb)(void *ctx, char *out, size_t cap);

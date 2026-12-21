@@ -15,6 +15,12 @@ class Receiver(unittest.TestCase):
         host, port = self.child.stdout.readline().strip().split(":")
         self.assertEqual(host, "127.0.0.1")
         self.port = int(port)
+        self.read_pin()
+
+    def read_pin(self):
+        line = self.child.stdout.readline().strip()
+        self.assertRegex(line, r"^PIN: [1-9][0-9]{5}$")
+        self.pin = line[5:]
 
     def close(self):
         self.child.stdin.close()
@@ -27,13 +33,15 @@ class Receiver(unittest.TestCase):
                 self.child.kill()
                 self.child.wait()
 
-    def call(self, path, expected=200, method="GET", body=None):
+    def call(self, path, expected=200, method="GET", body=None, headers=None):
         client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
         try:
+            if headers is None:
+                headers = {"X-GiftBridge-Pin": self.pin} if self.pin and path != "/status" else {}
             if method == "POST":
-                client.request(method, path, json.dumps(body or {}), {"Content-Type": "application/json"})
+                client.request(method, path, json.dumps(body or {}), {"Content-Type": "application/json", **headers})
             else:
-                client.request(method, path)
+                client.request(method, path, headers=headers)
             resp = client.getresponse()
             self.assertEqual(resp.status, expected)
             data = resp.read()
@@ -51,6 +59,44 @@ class Receiver(unittest.TestCase):
         result = self.call("/actions/" + action, expected, "POST")
         if expected == 200:
             self.assertEqual(result, {"ok": True, "accepted": action})
+
+    def test_pairing(self):
+        self.open()
+        first = self.pin
+        status = self.call("/status")
+        self.assertTrue(status["stream"]["enabled"] and status["pin_required"])
+        self.assertNotIn(first, json.dumps(status))
+        self.assertNotIn("debug_pin", json.dumps(status))
+        challenge = {"error": "pin required or invalid", "pin_required": True}
+        for method, path in (("GET", "/actions"), ("GET", "/trigger/actions"), ("POST", "/trigger"),
+                             ("POST", "/actions/hurricane"), ("PUT", "/shutdown")):
+            for headers in ({}, {"Authorization": "Bearer 000000"}):
+                self.assertEqual(self.call(path, 401, method, {"action": "plane"}, headers), challenge)
+        self.assertTrue(self.call("/status")["restored"])
+        self.assertEqual(self.call("/status")["planes"], 0)
+        bearer = {"Authorization": f"Bearer {first}"}
+        self.assertEqual(self.call("/actions", headers=bearer), self.call("/actions"))
+        self.assertEqual(self.call("/trigger/actions", headers=bearer), self.call("/trigger/actions"))
+        self.assertEqual(self.call("/trigger", 200, "POST", {"action": "plane"}, bearer)["accepted"], "plane")
+
+        print("off", file=self.child.stdin, flush=True)
+        self.assertEqual(self.child.stdout.readline(), "PIN: Off\n")
+        self.pin = None
+        status = self.call("/status")
+        self.assertFalse(status["stream"]["enabled"])
+        self.assertIs(status["pin_required"], False)
+        self.assertNotIn(first, json.dumps(status))
+        self.call("/trigger", 409, "POST", {"action": "plane"})
+        self.call("/trigger/actions", 409)
+
+        print("on", file=self.child.stdin, flush=True)
+        self.read_pin()
+        self.assertNotEqual(self.pin, first)
+        self.assertEqual(self.call("/actions", 401, headers=bearer), challenge)
+        self.assertTrue(self.step(1000)["pin_required"])
+        self.fire("hurricane")
+        self.assertTrue(self.step(50)["storm"])
+        self.assertTrue(self.call("/shutdown", method="PUT")["shutdown"])
 
     def test_unbound(self):
         self.open("--plane-only")
@@ -106,6 +152,25 @@ class Receiver(unittest.TestCase):
         self.assertTrue(self.step(1100)["restored"])
         self.fire("water")
         self.assertTrue(self.step(11000)["restored"])
+
+    def test_vortex_trigger(self):
+        self.open()
+        offered = {a["id"]: a["params"] for a in self.call("/trigger/actions")["actions"]}
+        self.assertEqual(offered["vortex"], ["strength", "radius"])
+        self.assertEqual(offered["meteor-traffic"], [])
+        self.call("/trigger", 409, "POST", {"action": "vortex", "params": {"radius": "wide"}})
+        self.assertTrue(self.call("/status")["restored"])
+        body = {"action": "vortex", "durationMs": 30000, "params": {"strength": 2.5, "radius": 65}}
+        self.assertEqual(self.call("/trigger", 200, "POST", body)["accepted"], "vortex")
+        halfway = self.step(15000)
+        self.assertEqual(halfway["stream"]["seconds"], 15)
+        late = self.step(14000)
+        self.assertGreater(late["moves"], halfway["moves"])
+        self.assertEqual(late["stream"]["seconds"], 1)
+        self.call("/trigger", 200, "POST", {"action": "vortex", "durationMs": 300000})
+        self.assertEqual(self.step(1000)["stream"]["seconds"], 120)
+        self.assertEqual(self.step(60000)["stream"]["seconds"], 60)
+        self.assertTrue(self.step(60000)["restored"])
 
     def test_creator_discovery(self):
         self.open("--modules")

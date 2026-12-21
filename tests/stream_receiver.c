@@ -33,6 +33,7 @@ static size_t route(void *ctx, const char *id, char *out, size_t cap)
 static size_t catalog(void *ctx, char *out, size_t cap)
 {
     Receiver *r = ctx;
+    if (!r->menu.remote) return 0;
     return stream_trigger_catalog_json(&r->menu, r->menu.world != NULL, out, cap);
 }
 
@@ -57,9 +58,9 @@ static size_t status(void *ctx, char *out, size_t cap)
     TestWorld *w = &r->world;
     char state[224];
     if (!stream_status_json(&r->menu, state, sizeof(state))) return 0;
-    int n = snprintf(out, cap, "{\"simulated\":true,\"stream\":%s,\"planes\":%u,"
+    int n = snprintf(out, cap, "{\"simulated\":true,\"pin_required\":%s,\"stream\":%s,\"planes\":%u,"
                      "\"storm\":%s,\"water\":%.2f,\"dog\":%s,\"moves\":%u,\"lights\":%u,"
-                     "\"restored\":%s}\n", state, w->planes,
+                     "\"restored\":%s}\n", r->menu.pairing_pin[0] ? "true" : "false", state, w->planes,
                      w->current == w->host.storm ? "true" : "false", (double)w->height,
                      w->avatar.model == w->host.dog.model ? "true" : "false", w->moves, w->lights,
                      !r->menu.active && world_restored(w) ? "true" : "false");
@@ -91,6 +92,7 @@ int main(int argc, char **argv)
         !stream_set_remote(&r.menu, true, 0)) return 1;
     PhoneHttp http = PHONE_HTTP_CLOSED;
     r.menu.allow_remote_props = r.menu.allow_remote_teleports = modules;
+    http.required_pin = r.menu.pairing_pin;
     http.stream_cb = route;
     http.trigger_catalog_cb = catalog;
     http.trigger_cb = trigger;
@@ -101,7 +103,8 @@ int main(int argc, char **argv)
     socklen_t length = sizeof(addr);
     if (getsockname(http.listener, (struct sockaddr *)&addr, &length) ||
         ntohl(addr.sin_addr.s_addr) != INADDR_LOOPBACK) return 1;
-    printf("127.0.0.1:%u\n", (unsigned)ntohs(addr.sin_port));
+    // The local test process stands in for the phone display and physical switch.
+    printf("127.0.0.1:%u\nPIN: %s\n", (unsigned)ntohs(addr.sin_port), r.menu.pairing_pin);
     fflush(stdout);
     uint64_t start = clock_ms();
     struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -113,6 +116,12 @@ int main(int argc, char **argv)
         if (ready) {
             char line[32];
             if (!manual || !fgets(line, sizeof(line), stdin)) break;
+            if (!strcmp(line, "on\n") || !strcmp(line, "off\n")) {
+                if (!stream_set_remote(&r.menu, !strcmp(line, "on\n"), r.now)) break;
+                printf("PIN: %s\n", r.menu.remote ? r.menu.pairing_pin : "Off");
+                fflush(stdout);
+                continue;
+            }
             unsigned long dt = strtoul(line, NULL, 10);
             if (!dt || dt > 60000) break;
             advance(&r, r.now + dt);

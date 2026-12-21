@@ -91,6 +91,7 @@ typedef struct {
     float overlay_duration;
     int overlay_font_size;
     uint32_t overlay_pos;
+    float param_strength, param_radius;
 } StreamTriggerReq;
 
 // Parse a local HTTP POST /trigger JSON envelope into req.

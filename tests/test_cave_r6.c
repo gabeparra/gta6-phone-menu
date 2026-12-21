@@ -605,14 +605,22 @@ static void timed_weather(void)
     weather_tick(0, &ipc);
     CHECK(releases_weather == 1 && !ipc.weather_pinned && !ipc.weather_deadline_us);
     weather_set(0, &ipc, 1, UINT64_C(125000) << 32);
-    CHECK(ipc.weather_deadline_us == ipc.script_us + 120000000);
+    CHECK(ipc.weather_deadline_us == ipc.script_us + 125000000);
+    weather_set(0, &ipc, 1, (UINT64_C(300001) << 32) | 1);
+    CHECK(ipc.weather_deadline_us == ipc.script_us + 300000000);
+    ipc.script_us += 299999999;
+    weather_tick(0, &ipc);
+    CHECK(ipc.weather_pinned && releases_weather == 1);
+    ++ipc.script_us;
+    weather_tick(0, &ipc);
+    CHECK(!ipc.weather_pinned && releases_weather == 2);
     weather_set(0, &ipc, 2, 1);
     CHECK(ipc.weather_pinned && !ipc.weather_deadline_us);
     weather_set(0, &ipc, 0, 0);
-    CHECK(!ipc.weather_pinned && releases_weather == 2 && weather_sets == 3);
+    CHECK(!ipc.weather_pinned && releases_weather == 3 && weather_sets == 4);
     weather_set(0, &ipc, 1, UINT64_C(5000) << 32);
     clear_legacy(&shared, &ipc);
-    CHECK(!ipc.weather_pinned && !ipc.weather_deadline_us && releases_weather == 3);
+    CHECK(!ipc.weather_pinned && !ipc.weather_deadline_us && releases_weather == 4);
 }
 
 static void waypoint(void)

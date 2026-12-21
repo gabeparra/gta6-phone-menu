@@ -1023,9 +1023,12 @@ static void creator_actions_and_trigger(void)
     CHECK(ps5_stream_world_nametags(&w, false) && !f.ipc.nametags_enabled);
     CHECK(!ps5_stream_world_tag_vehicle(&w, 234, 56, 78, "off"));
     CHECK(ps5_stream_world_set_weather_hash(&w, GTA6_WEATHER_SUNNY_HASH, 150000));
-    queued(STREAM_CMD_SET_WEATHER, GTA6_WEATHER_SUNNY_HASH, (UINT64_C(120000) << 32) | 1);
+    queued(STREAM_CMD_SET_WEATHER, GTA6_WEATHER_SUNNY_HASH, (UINT64_C(150000) << 32) | 1);
+    f.ipc.cmd_ack = f.ipc.cmd_seq;
+    CHECK(ps5_stream_world_set_weather_hash(&w, GTA6_WEATHER_SUNNY_HASH, UINT32_MAX));
+    queued(STREAM_CMD_SET_WEATHER, GTA6_WEATHER_SUNNY_HASH, (UINT64_C(300000) << 32) | 1);
     CHECK(ps5_stream_world_hud_toast(&w, "test", 2));
-    queued(STREAM_CMD_SET_WEATHER, GTA6_WEATHER_SUNNY_HASH, (UINT64_C(120000) << 32) | 1);
+    queued(STREAM_CMD_SET_WEATHER, GTA6_WEATHER_SUNNY_HASH, (UINT64_C(300000) << 32) | 1);
     f.ipc.cmd_ack = f.ipc.cmd_seq;
     CHECK(ps5_stream_world_set_weather_hash(&w, 0, 0));
     queued(STREAM_CMD_SET_WEATHER, 0, 0);
@@ -1144,7 +1147,9 @@ static void creator_actions_and_trigger(void)
     CHECK(!TRIGGER("{\"action\":\"nametags\",\"params\":{\"enabled\":\"true\"}}"));
     CHECK(TRIGGER("{\"action\":\"weather\",\"value\":\"sunny\",\"durationMs\":9375}"));
     CHECK(tm.weather_hash == GTA6_WEATHER_SUNNY_HASH && tm.weather_ms == 9375);
-    CHECK(TRIGGER("{\"action\":\"weather\",\"value\":\"sunny\",\"durationMs\":130000}") && tm.weather_ms == 120000);
+    CHECK(TRIGGER("{\"action\":\"weather\",\"value\":\"sunny\",\"durationMs\":130000}") && tm.weather_ms == 130000);
+    CHECK(TRIGGER("{\"action\":\"weather\",\"value\":\"rain\",\"durationMs\":300001}") && tm.weather_ms == 300000);
+    CHECK(TRIGGER("{\"action\":\"weather\",\"value\":\"rain\",\"durationMs\":0}") && !tm.weather_ms);
     CHECK(TRIGGER("{\"action\":\"weather\",\"phase\":\"end\"}") && !tm.weather_ms && !tm.weather_hash);
 #undef TRIGGER
     CHECK(stream_trigger_dispatch(
@@ -1285,6 +1290,29 @@ static bool dispatch(const char *body)
     char out[256];
     StreamTriggerOps ops = {.ctx = &w, .power = queue_power};
     return stream_trigger_dispatch(&s, &ops, 5000, NULL, NULL, body, out, sizeof(out)) > 0;
+}
+
+static void vortex_frame(void)
+{
+    static const struct { int radius; float ring; } cases[] = {{10, 1.8f}, {26, 3}, {39, 4.5f}, {80, 6}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        fresh(true);
+        cars();
+        CHECK(stream_set_remote(&s, true, 0));
+        char body[128];
+        snprintf(body, sizeof(body), "{\"action\":\"vortex\",\"durationMs\":300000,"
+                 "\"params\":{\"radius\":%d,\"strength\":2}}", cases[i].radius);
+        CHECK(dispatch(body));
+        tick(20000);
+        CHECK(f.ipc.light_count == 8 && f.ipc.motion_count == SCENE_CARS && f.ipc.scene_fx_kind == 2);
+        for (unsigned j = 0; j < f.ipc.light_count; ++j) {
+            const StreamLightItem *light = &f.ipc.lights[j];
+            CHECK(fabsf(hypotf(light->x - 15, light->y) - cases[i].ring) < 0.001f);
+        }
+        CHECK(s.seconds == 285 && f.ipc.motions[0].vz > 0 && f.ipc.motions[0].vz <= 18);
+        tick(305000);
+        CHECK(s.phase == FX_IDLE && !f.ipc.motion_count);
+    }
 }
 
 static void sandbox_scenes(void)
@@ -1588,6 +1616,7 @@ int main(void)
     water_quads_patch();
     traffic(FX_METEORS);
     traffic(FX_VORTEX);
+    vortex_frame();
     batches();
     dog();
     dog_cancel();

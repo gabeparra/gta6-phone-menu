@@ -1731,6 +1731,9 @@ static void test_stream_controls(void)
     EXPECT(phone_app_current_page(&app) == PHONE_PAGE_STREAM, "Settings opens Stream Effects");
     EXPECT(!in.stream.remote, "stream defaults off");
     verify_page_ui(&app, &in, "Stream Effects (standalone)");
+    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 0, "Streamer Mode", "PIN: Off", false);
     // For all 32 combinations, every action row must fire precisely its visible ID.
     for (unsigned mask = 0; mask <= FX_TIMED_MASK; ++mask) {
         if (mask & ~FX_TIMED_MASK) continue;
@@ -1769,10 +1772,18 @@ static void test_stream_controls(void)
     EXPECT(!(o.actions & PHONE_ACT_STREAM_SWITCH), "no accidental arm with directional keys");
     o = press_btn(&app, &in, GAME_PAD_CROSS);
     EXPECT((o.actions & PHONE_ACT_STREAM_SWITCH) && o.allow_stream, "confirm enables access");
+    EXPECT(stream_set_remote(&in.stream, o.allow_stream, in.now_us / 1000), "pair through phone switch");
+    char shown[16];
+    snprintf(shown, sizeof(shown), "PIN: %s", in.stream.pairing_pin);
+    EXPECT(strlen(in.stream.pairing_pin) == 6, "six digits on the phone");
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 0, "Streamer Mode", shown, false);
+    EXPECT(slots[10].num[0] + slots[10].num[2] <= slots[15].num[0], "room for PIN beside label");
+    verify_page_ui(&app, &in, "Stream Effects (paired)");
+    EXPECT(strstr(slots[29].html, "Plane only"), "stream switch does not promise timed effects");
     // Reproduce closing the phone with a direction still held and only the plane available.
     PhoneApp closing = app;
     PhoneAppInput live = in;
-    live.stream.remote = true;
     live.buttons = GAME_PAD_UP;
     live.now_us += 60000u;
     (void)phone_app_step(&closing, &live);
@@ -1801,13 +1812,12 @@ static void test_stream_controls(void)
         EXPECT(!o.actions && !o.pad_block_mask && !paused.hold_btn,
                "pause map keeps input during stream action at step %zu", i);
     }
-    in.stream.remote = true;
-    CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
-    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
-    EXPECT(strstr(slots[29].html, "Plane only"), "stream switch does not promise timed effects");
     o = press_btn(&app, &in, GAME_PAD_CROSS);
     EXPECT((o.actions & PHONE_ACT_STREAM_SWITCH) && !o.allow_stream, "confirm disables access");
-    in.stream.remote = false;
+    EXPECT(stream_set_remote(&in.stream, o.allow_stream, in.now_us / 1000), "disarm through phone switch");
+    phone_app_build_ui(&app, &in, NULL, NULL, NULL, NULL, slots);
+    expect_row(slots, 0, "Streamer Mode", "PIN: Off", false);
+    EXPECT(!strstr(slots[15].html, shown), "discard old pairing display");
     EXPECT(phone_app_page_row_count(PHONE_PAGE_STREAM, 0, &in) == 4, "three switches and a plane");
     in.nametags_enabled = true;
     (void)press_btn(&app, &in, GAME_PAD_DOWN);

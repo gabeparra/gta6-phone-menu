@@ -1590,6 +1590,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
         float slider_frac = 0.0f;
         bool use_compact_lbl = false;
         int label_size = 0; // 0 = standard or compact size
+        float extra_value_width = 0.0f;
 
         StreamPower power = power_at(page, r, NULL);
         const CreatorRow *row = creator_row(page, r);
@@ -2243,9 +2244,11 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
 
         case PHONE_PAGE_STREAM:
             if (r == 0) {
-                label = "Allow stream";
+                label = "Streamer Mode";
                 light = in->stream.remote;
-                snprintf(val_txt, sizeof(val_txt), "%s", in->stream.remote ? "On" : "Off");
+                label_size = 28;
+                extra_value_width = 46.0f;
+                snprintf(val_txt, sizeof(val_txt), "PIN: %s", light ? in->stream.pairing_pin : "Off");
             } else if (r == 1 || r == 2) {
                 label = r == 1 ? "3D Donor Tags" : "In-Game Overlay";
                 light = r == 1 ? in->nametags_enabled : in->overlay_enabled;
@@ -2389,7 +2392,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             if (len >= 13 && lsize > 30) lsize = 30;
         }
         ly += (34 - lsize) * 0.55f;
-        set_text(&slots[10 + v], sx + 18.0f + inset, ly, 294.0f - inset, 54.0f, fid, "left",
+        set_text(&slots[10 + v], sx + 18.0f + inset, ly, 294.0f - inset - extra_value_width, 54.0f, fid, "left",
                  lsize, lcol, label, false, 0u, 1.0f);
 
         // Slots 15..19: Right-side value pill or slider readout + Slots 20..25: slider track/fill
@@ -2407,8 +2410,8 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
             }
         } else {
             int value_size = strlen(val_txt) >= 8 ? 22 : strlen(val_txt) >= 6 ? 26 : 30;
-            set_text(&slots[15 + v], sx + 326.0f, ry + 26.0f, 114.0f, 62.0f, fid, "center", value_size,
-                     tcol, val_txt, pill_bg, pcol, 1.0f);
+            set_text(&slots[15 + v], sx + 326.0f - extra_value_width, ry + 26.0f,
+                     114.0f + extra_value_width, 62.0f, fid, "center", value_size, tcol, val_txt, pill_bg, pcol, 1.0f);
         }
     }
 
@@ -2504,7 +2507,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
         const char *note;
         if (page == PHONE_PAGE_MODULES)
             note = sel == ROWS(module_rows) ? "X shows a four-second message" :
-                   sel < 2 ? (in->stream.remote ? "X switches remote access" : "Allow stream is off") :
+                   sel < 2 ? (in->stream.remote ? "X switches remote access" : "Streamer Mode is off") :
                              "Left / Right to choose, X to test";
         else if (page == PHONE_PAGE_TELEPORTS && sel == 0)
             note = "Left / Right to choose, X to go";
