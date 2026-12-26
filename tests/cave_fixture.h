@@ -85,7 +85,7 @@ static uint64_t mock_map;
 static uint32_t health, visible, scale, blackout, drunk, cam, ammo, reload, belt, flag, velocity;
 static unsigned light_calls, fx, trick_calls, fixes, refill, density, knockout, flee, wash, tyres, upright, explode;
 static bool ready, live = true, swim;
-static uint64_t actor = 1, ambient_guid_hi;
+static uint64_t actor = 1, ambient_guid_hi, ragdolled_ped;
 static bool airborne;
 static unsigned no_fall, tasks_cleared, ragdoll_enabled;
 static bool (*extra_native)(uint64_t, uint64_t *, uint32_t, uint64_t *);
@@ -355,6 +355,10 @@ static uint32_t native_bool_guid(uint64_t base, uint64_t rva, const uint64_t *g)
     if (rva == GTA6_NAT_IS_PED_JUMPING) return 0;
     if (rva == GTA6_NAT_IS_SHOOTING) return shooting;
     if (rva == GTA6_NAT_IS_RUNNING) return 1;
+    if (rva == GTA6_NAT_IS_PED_RAGDOLL && g[0] >= 3 && g[0] <= 6) {
+        CHECK(g[1] == ambient_guid_hi);
+        return g[0] == ragdolled_ped;
+    }
     if (rva == GTA6_NAT_IS_ENT_IN_AIR) return airborne;
     CHECK(rva == GTA6_NAT_IS_VISIBLE && g[0] == 1);
     return visible;

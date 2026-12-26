@@ -1,4 +1,4 @@
-"""Offline Beta 0.12 through 0.15 audit. No game, network, copied code or shipped reference data."""
+"""Offline menu and optional local PS5 handler checks. No shipped reference data."""
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -27,7 +27,7 @@ REUSED = {
     "NAT_REQUEST_MODEL": 0x650D4,
     "NAT_HAS_MODEL_LOADED": 0x65034, "NAT_RELEASE_MODEL": 0x66362,
     "NAT_IS_MODEL_CDIMAGE": 0x650B9, "NAT_IS_MODEL_VALID": 0x3A127,
-    "NAT_START_RAY": 0x5EC4D, "NAT_RAY_RESULT": 0x5ECBB, "NAT_IS_ENT_IN_AIR": 0xA36D,
+    "NAT_START_RAY": 0x5EC4D, "NAT_RAY_RESULT": 0x5ECBB, "NAT_IS_PED_RAGDOLL": 0xA36D,
 }
 R5_SITES = {
     "RVA_DELETE_VEHICLE": 0x31E91, "RVA_WAYPOINT_MGR": 0x29318,
@@ -54,6 +54,26 @@ def strings(source, name):
     return re.findall(r'"([^"]+)"', body)
 
 
+def verify_ragdoll(directory, values):
+    # The reference menu uses only the query. The task comes from the game's
+    # own PED handler. Keep the two local 01.002.001 windows optional.
+    start = values["NAT_SET_PED_TO_RAGDOLL"]
+    assert start == 0x06C51B20 and values["NM_RELAX"] == joaat(b"relax")
+    task = directory / "set_ped_to_ragdoll.bin"
+    query = directory / "is_ped_ragdoll.bin"
+    if not task.exists() and not query.exists():
+        print("R16: task RVA and RELAX hash checked, local handler windows absent")
+        return
+    setter, getter = task.read_bytes(), query.read_bytes()
+    assert sha256(setter).hexdigest() == "b89bcc6d55e57cbf22c9c6ba12873dc5347cc3558bc8eeb6bb4f5f8364404ed7"
+    assert sha256(getter).hexdigest() == "2663fd57691f3ac15b6259dec5883b7fb20e2a4acaae84bc28972c5d6a65f5f3"
+    assert struct.unpack_from("<Q", setter, 0xD62)[0] == 0x54B629567F80CD9A
+    assert struct.unpack_from("<Q", getter, 0xBA)[0] == 0xA7E3A4AAB81B1688
+    assert struct.unpack_from("<I", setter, 0x125)[0] == values["NM_RELAX"]
+    assert start + 0x142 + struct.unpack_from("<i", setter, 0x13E)[0] == 0x027C2190
+    print("R16: both PS5 PED handlers, native IDs, RELAX mode and task factory verified")
+
+
 def verify(directory):
     elf = (directory / "menu.elf").read_bytes()
     assert sha256(elf).hexdigest() == "3c08933dc6c2945386f8c0bc01f639c0fb9bea43d670e6ebad1486fc06fb1e76"
@@ -65,6 +85,7 @@ def verify(directory):
     section = header.split("// Beta 0.12.", 1)[1].split("// Beta 0.11.", 1)[0]
     values = {k: int(v, 0) for k, v in re.findall(
         r"^#define GTA6_(\w+)\s+(?:UINT(?:32|64)_C\()?(0x[0-9a-fA-F]+|[0-9]+)", header, re.M)}
+    verify_ragdoll(directory, values)
     checked = 0
     asm = {}
     row = re.compile(r"^\s*([a-f0-9]+):\t([0-9a-f ]+)(?:\t(.*))?")

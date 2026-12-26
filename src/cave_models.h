@@ -102,6 +102,8 @@ bool scan_peds(PhoneShared *s, StreamIpcBlock *st, const uint8_t *player, uint32
                          same_owner(candidate, st->dog_guid) || same_owner(candidate, st->orig_guid))) continue;
             if (resolve_guid(base, candidate) != ent || !ped_on_foot(base, candidate)) continue;
             if (wave) {
+                if (!(wave & 0xffffu) && native_bool_guid(base, GTA6_NAT_IS_PED_RAGDOLL, candidate))
+                    continue;
                 wave_hit(base, candidate, pos, x, y, wave & 0xffffu, true);
                 if (!(wave & 0xffffu) && x*x + y*y >= scalar(16)) ++st->wave_far_hits;
                 if (++hits == 6) break;

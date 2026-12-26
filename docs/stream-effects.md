@@ -52,7 +52,7 @@ These actions are available under **Settings > Powers (Beta) > Chaos & Teleport*
 | Action | Parameters | Behavior |
 | --- | --- | --- |
 | `shockwave` | `strength`, `radius` | Push up to six empty vehicles and six eligible pedestrians outward once. |
-| `npc_ragdoll_wave` | `radius` | Lift up to six pedestrians on foot by 3 m and apply an outward push and forward rotation. Pedestrians can land in a crouch and walk away. |
+| `npc_ragdoll_wave` | `radius` | Ask up to six nearby pedestrians on foot to collapse in place. Skip anyone already ragdolled. |
 | `vehicle_spinout` | `strength` | Add sideways motion and yaw to the current vehicle. On foot it leaves the last vehicle alone. |
 | `moon_gravity` | No `params` keys | Lift the player on foot and nearby empty cars, then slow their descent. Top-level `durationMs` defaults to 15000 and caps at 60000. Expiry and panic stop the velocity updates. |
 | `vehicle_catapult` | `height` | Launch the current vehicle once, preserving horizontal momentum. Height defaults to 55 m and is limited to 10 to 100 m. On foot the request is unavailable. |
@@ -68,13 +68,21 @@ A burst saves the original natural weather indices and blend once, even if the t
 
 `despawn_vehicle` targets the latest resolved menu spawn even without a donor tag. It rechecks the full handle, the player's vehicle and all seats. A player standing beside an empty tracked car can remove it. A lingering player seat record gets up to 500 ms to clear. If this session has no menu spawn, the last-vehicle and validated tag fallback still applies.
 
+### v0.5.1 pedestrian falls
+
+The wave sends each eligible pedestrian one NaturalMotion RELAX task with a 1.5 to 2.2 second duration window. It leaves coordinates, velocity, ragdoll permissions and player controls alone. There is no explosion or fallback if the game declines a task. The debug counter `wave_far_hits` counts attempts at least 4 m away, so a counter increase alone does not confirm a fall.
+
+On PS5 `PPSA38500` update `01.002.001`, `SET_PED_TO_RAGDOLL` at `0x06C51B20` takes two GUID words and a pointer to a descriptor. The RELAX branch reads the 32-bit mode `0x4349E22B` and two 32-bit durations in milliseconds. It passes the minimum and maximum by value to the task factory at `0x027C2190`.
+
+`SET_PED_CAN_RAGDOLL` at `0x06C3ED40` only changes permission when enabling ragdoll. It looks up the component from the ped handle at `+0x9C` and changes the low nibble at component offset `+0x4AC` from 0 to 2. The query at `0x06C374D0` checks that field for state 6. Older code calls the query `IS_ENT_IN_AIR`, which explains why it can return false during a skydive.
+
+In the offline lobby test, two standing pedestrians 3.94 and 4.37 m away fell to the floor without rising first. All four tracked pedestrians entered state 6 and fell 0.79 to 0.87 m. Across 196 samples over 6.51 seconds, the player stayed upright with zero wanted stars and 0.00 m displacement. Some other attempts did not enter state 6.
+
 ### v0.5 hardware follow-up
 
 The game can reconstruct a parked, previously driven spawn more than once. After each confirmed retirement, the watch keeps its original 45-second deadline. It checks for a new protected vehicle of the same model within 2 m of the parked spot. To account for rolling on slopes, it also checks up to 3 m away when the heading matches and the car is within 0.5 m of the original line of travel and 1 m of the original elevation. It checks all seats before each attempt. A new menu spawn, reoccupation, All Clear or expiry stops automatic removal.
 
 ### Beta 0.23.1 gameplay fixes
-
-The wave clears each pedestrian's tasks, enables ragdoll and lifts them straight up while preserving their heading. It then wakes physics and requests 10 m/s outward, 5 m/s upward and 5 radians/s of pitch. The wave uses no area effects at any distance. A full knockdown is still unconfirmed on PS5. The target counter records attempts.
 
 An HTTP 200 accepts the despawn command. The game-side vehicle delete returns no result, so the script now checks the pool before reporting success or forgetting the handle. A driven menu spawn that survives for 500 ms gets one generic entity cleanup attempt after another identity and occupancy check. An unconfirmed delete leaves the car available for retry. After a confirmed removal the script checks for a late return for 45 seconds without blocking other commands. Version 0.23.1 required the same pointer, full handle and GUID. Version 0.5 also handles new generations as described above. Reentry blocks automatic cleanup. All Clear cancels pending checks. No mission flags are changed.
 
@@ -426,7 +434,7 @@ Run `make test-stream` with a C11 compiler, Python 3 and an x86-64 POSIX host. N
 
 The sandbox fixture checks actor ownership, delayed restoration, camera takeover and exit, item validation, timer cleanup and bounded shots. The garage tests exercise all ten slots, invalid input and atomic replacement. The HTTP tests compare the full 128-action sample body (18446 bytes) with a 32256-byte limit. The loopback receiver checks all 84 actions in the 7387-byte catalog and rejects remote save mutations.
 
-For the separate Beta 0.11 and 0.12 reference checks, run `make check-reference REF=DIRECTORY` with the directory containing the supplied `menu.elf` and `menu.asm`. These files are not distributed with the project.
+Run `make check-reference REF=DIRECTORY` with the directory containing the supplied `menu.elf` and `menu.asm`. For the optional PS5 ragdoll checks, include both local handler windows from `01.002.001` in that directory. Use `set_ped_to_ragdoll.bin` for the `0xDB5` bytes at RVA `0x06C51B20` and `is_ped_ragdoll.bin` for the `0xD1` bytes at RVA `0x06C374D0`. The checker verifies both digests, native IDs, the RELAX mode and its task factory. No reference files ship with the project.
 
 For a desktop rehearsal, run `./build/test-receiver --serve` and use the printed loopback address in **Action catalog**. The separate `--plane-only` option exercises the same catalog limit as the current console build. Both are simulations, bind only to loopback and stop on Enter or after 90 seconds. The fixture reports `simulated=true` and prints its final recovery result.
 

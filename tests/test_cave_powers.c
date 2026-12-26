@@ -7,24 +7,16 @@ static uint32_t rows[2][8] = {{51}, {52}};
 static unsigned stumble_step;
 static float sky[3];
 
-// A pedestrian can share the player's horizontal position on a different level.
-// Even with no radial direction the launch must be finite and target only that GUID.
+// An overlapping pedestrian still receives only a GUID-targeted task.
+// A rejected request must never fall back to a teleport, impulse or explosion.
 static bool record_overlap(uint64_t rva, uint64_t *args, uint32_t n, uint64_t *ret)
 {
-    (void)ret;
-    CHECK(n >= 2 && args[0] == 3 && args[1] == 17);
-    if (rva == GTA6_NAT_SET_ENT_COORDS) {
-        CHECK(n == 8 && args[2] == pack_f32_pair(-12, 9) && args[3] == f32_bits(-1));
-        CHECK(args[4] == GTA6_KEEP_HEADING_BITS && !args[5] && !args[6] && !args[7]);
-        return true;
-    }
-    if (rva == GTA6_NAT_SET_ENT_VELOCITY)
-        CHECK(n == 4 && args[2] == pack_f32_pair(10, 0) && args[3] == f32_bits(5));
-    if (rva == GTA6_NAT_SET_ANGULAR_VELOCITY) {
-        CHECK(n == 4 && power_float((uint32_t)args[2]) == 0 && args[2] >> 32 == f32_bits(5) && !args[3]);
-        return true;
-    }
-    return false;
+    CHECK(rva == GTA6_NAT_SET_PED_TO_RAGDOLL && n == 3);
+    CHECK(args[0] == 3 && args[1] == 17 && args[2] && !(args[2] & 15));
+    const volatile uint32_t *params = (const volatile uint32_t *)(uintptr_t)args[2];
+    CHECK(params[0] == 0x4349e22bu && params[1] == 1500 && params[2] == 2200 && !params[3]);
+    ret[0] = 0;
+    return true;
 }
 
 static void overlapping_wave(void)
@@ -35,7 +27,7 @@ static void overlapping_wave(void)
     extra_native = record_overlap;
     wave_hit(0, guid, pos, 0, 0, 0, true);
     extra_native = NULL;
-    CHECK(calls == before + 6 && velocity == pushes + 1 && fx == effects);
+    CHECK(calls == before + 1 && velocity == pushes && fx == effects);
 }
 
 static bool record_effect(uint64_t rva, uint64_t *args, uint32_t n, uint64_t *ret)

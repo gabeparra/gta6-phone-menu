@@ -6,33 +6,18 @@ static void put64(void *where, uint64_t value) { memcpy(where, &value, sizeof(va
 static unsigned wave_calls;
 static bool record_wave(uint64_t rva, uint64_t *args, uint32_t n, uint64_t *ret)
 {
-    (void)ret;
     if (rva == GTA6_NAT_GET_SCRIPT_PED) return false;
-    static const uint64_t order[] = {
-        GTA6_NAT_GET_VEH_PED_IS_IN, GTA6_NAT_CLEAR_PED_TASKS, GTA6_NAT_SET_PED_CAN_RAGDOLL,
-        GTA6_NAT_SET_ENT_COORDS, GTA6_NAT_ACTIVATE_PHYSICS, GTA6_NAT_SET_ENT_VELOCITY,
-        GTA6_NAT_SET_ANGULAR_VELOCITY
-    };
-    unsigned count = sizeof(order) / sizeof(order[0]);
-    unsigned i = wave_calls / count;
-    CHECK(i < 2 && rva == order[wave_calls % count]);
-    CHECK(n >= 2 && args[0] == 3 + i && args[1] == ambient_guid_hi);
-    ++wave_calls;
-    if (rva == GTA6_NAT_SET_ENT_COORDS) {
-        float pos[3];
-        read_pos(&shared, animals[i], pos);
-        CHECK(n == 8 && args[2] == pack_f32_pair(pos[0], pos[1]));
-        CHECK(args[3] == f32_bits(pos[2] + 3) && args[4] == GTA6_KEEP_HEADING_BITS);
-        CHECK(!args[5] && !args[6] && !args[7]);
-        return true;
+    unsigned i = wave_calls / 2;
+    CHECK(i < 2 && n == 3 && args[0] == 3 + i && args[1] == ambient_guid_hi);
+    if (!(wave_calls++ & 1u)) {
+        CHECK(rva == GTA6_NAT_GET_VEH_PED_IS_IN && !args[2]);
+        return false;
     }
-    if (rva == GTA6_NAT_SET_ENT_VELOCITY)
-        CHECK(n == 4 && args[2] == pack_f32_pair(i ? -6 : 6, 8) && args[3] == f32_bits(5));
-    if (rva == GTA6_NAT_SET_ANGULAR_VELOCITY) {
-        CHECK(n == 4 && args[2] == pack_f32_pair(-4, i ? -3 : 3) && !args[3]);
-        return true;
-    }
-    return false;
+    CHECK(rva == GTA6_NAT_SET_PED_TO_RAGDOLL && args[2] && !(args[2] & 15));
+    const volatile uint32_t *params = (const volatile uint32_t *)(uintptr_t)args[2];
+    CHECK(params[0] == GTA6_NM_RELAX && params[1] == 1500 && params[2] == 2200);
+    ret[0] = i; // The first task is declined. Still try the next eligible pedestrian.
+    return true;
 }
 
 static void check_actors(void)
@@ -113,8 +98,8 @@ static void check_actors(void)
     extra_native = record_wave;
     post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
     tick(false);
-    CHECK(wave_calls == 14 && fx == before_fx && velocity == before_v + 2);
-    CHECK(tasks_cleared == 2 && ragdoll_enabled == 2);
+    CHECK(wave_calls == 4 && fx == before_fx && velocity == before_v && ipc.wave_far_hits == 1);
+    CHECK(!tasks_cleared && !ragdoll_enabled && !coords);
     extra_native = NULL;
     ambient_guid_hi = 0;
     put32(pool + GTA6_POOL_CAP_OFF, 1);
@@ -125,18 +110,21 @@ static void check_actors(void)
     tick(false);
     traffic_power(&shared, &ipc, ipc.player_pos, ipc.player_fwd);
     tick(false);
-    CHECK(fx == before_fx + 1 && velocity == before_v + 3 && !ipc.dog_guid[0]);
-    CHECK(tasks_cleared == 2 && ragdoll_enabled == 2);
+    CHECK(fx == before_fx + 1 && velocity == before_v + 1 && !ipc.dog_guid[0]);
+    CHECK(!tasks_cleared && !ragdoll_enabled && !coords);
     CHECK(!ipc.powers[SP_NPC_RAGDOLL_WAVE].deadline_us && !ipc.powers[SP_SHOCKWAVE].deadline_us);
     // Same direction as the close target, now 10 m away. Only Shockwave used an area effect.
     put32(animals[0] + 0x70, f32_bits(6));
     put32(animals[0] + 0x74, f32_bits(8));
+    ragdolled_ped = 3; // Already down. Do not restart the task or count another attempt.
+    CHECK(!scan_peds(&shared, &ipc, ped, 15u << 16) && ipc.wave_far_hits == 1);
+    ragdolled_ped = 0;
     wave_calls = 0;
     extra_native = record_wave;
     post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
     tick(false);
     extra_native = NULL;
-    CHECK(wave_calls == 7 && fx == before_fx + 1 && velocity == before_v + 4 && ipc.wave_far_hits == 2);
+    CHECK(wave_calls == 2 && fx == before_fx + 1 && velocity == before_v + 1 && ipc.wave_far_hits == 2);
     fx = before_fx;
     velocity = before_v;
     CHECK(model_command(&shared, &ipc, ped, original, true));

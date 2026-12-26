@@ -168,11 +168,15 @@
 #define GTA6_NAT_CLEAR_WEATHER           UINT64_C(0x06BCC050) // argc=0
 #define GTA6_NAT_DELETE_PED              UINT64_C(0x06C33B20) // argc=1: {&guid}
 #define GTA6_NAT_IS_PED_JUMPING          UINT64_C(0x06C373F0) // argc=2: {guid0, guid1} -> bool
-#define GTA6_NAT_IS_ENT_IN_AIR           UINT64_C(0x06C374D0) // argc=2: {guid0, guid1} -> bool
+#define GTA6_NAT_IS_PED_RAGDOLL          UINT64_C(0x06C374D0) // argc=2: {ped0, ped1} -> bool
+// Legacy callers use this name. The handler checks ragdoll state, not height.
+#define GTA6_NAT_IS_ENT_IN_AIR           GTA6_NAT_IS_PED_RAGDOLL
 #define GTA6_NAT_IS_ENT_IN_WATER         UINT64_C(0x06C393B0) // argc=2: {guid0, guid1} -> bool
 #define GTA6_NAT_GET_PED_GROUP           UINT64_C(0x06C3DC40) // argc=2: {guid0, guid1} -> grp_guid[2]
 #define GTA6_NAT_SET_PED_CAN_RAGDOLL     UINT64_C(0x06C3ED40) // argc=3: {ped0, ped1, allow}
 #define GTA6_NAT_SET_GROUP_MEMBER        UINT64_C(0x06C45990) // argc=4: {ped0, ped1, grp0, grp1}
+#define GTA6_NAT_SET_PED_TO_RAGDOLL      UINT64_C(0x06C51B20) // argc=3: {ped0, ped1, &params} -> bool
+#define GTA6_NM_RELAX                    UINT32_C(0x4349E22B) // joaat("relax")
 #define GTA6_NAT_PLAYER_PED_ID           UINT64_C(0x06C7C390) // argc=0 -> ped_guid[2]
 #define GTA6_NAT_CHANGE_PLAYER_PED       UINT64_C(0x06C7C7A0) // argc=6: {0, guid0, guid1, 0, 0, 0}
 #define GTA6_NAT_ACTIVATE_PHYSICS        UINT64_C(0x06C8F5F0) // argc=2: {guid0, guid1}

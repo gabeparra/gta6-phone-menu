@@ -228,28 +228,18 @@ static __attribute__((noinline))
 void wave_hit(uint64_t base, const uint64_t guid[2], const float pos[3],
               float dx, float dy, unsigned strength, bool pedestrian)
 {
-    float dist = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(dx*dx + dy*dy)));
     if (pedestrian && !strength) {
-        // Lift the target clear of ground locomotion before the impulse.
-        // Spatial pulses can alarm bystanders and stagger the player.
-        float x = dist > 0 ? dx / dist : scalar(1), y = dist > 0 ? dy / dist : 0;
-        float speed = scalar(10);
-        entity_call(base, GTA6_NAT_CLEAR_PED_TASKS, guid, 4, 0, 0);
-        entity_call(base, GTA6_NAT_SET_PED_CAN_RAGDOLL, guid, 3, 1, 0);
-        uint64_t args[8], ret[4];
-        cave_zero_u64(args, 8);
-        args[0] = guid[0];
-        args[1] = guid[1];
-        args[2] = pack_f32_pair(pos[0], pos[1]);
-        args[3] = f32_bits(pos[2] + scalar(3));
-        args[4] = GTA6_KEEP_HEADING_BITS;
-        native_call(base, GTA6_NAT_SET_ENT_COORDS, args, 8, ret);
-        entity_call(base, GTA6_NAT_ACTIVATE_PHYSICS, guid, 2, 0, 0);
-        set_velocity(base, guid, x * speed, y * speed, scalar(5));
-        entity_call(base, GTA6_NAT_SET_ANGULAR_VELOCITY, guid, 4,
-                    pack_f32_pair(y * scalar(-5), x * scalar(5)), 0);
+        // The RELAX branch consumes just mode, min_ms and max_ms synchronously.
+        // Volatile keeps the descriptor out of the discarded constant pool.
+        _Alignas(16) volatile uint32_t relax[4];
+        relax[0] = GTA6_NM_RELAX;
+        relax[1] = 1500;
+        relax[2] = 2200;
+        relax[3] = 0;
+        entity_call(base, GTA6_NAT_SET_PED_TO_RAGDOLL, guid, 3, (uintptr_t)relax, 0);
         return;
     }
+    float dist = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(dx*dx + dy*dy)));
     if (!(dist > 0)) return;
     if (pedestrian) {
         float feet[3] = {pos[0], pos[1], pos[2] - scalar(1)};

@@ -107,6 +107,7 @@ The PS5 modding community made this project possible. I'm grateful to everyone w
 - [ZiZc3/VI-Patch](https://github.com/ZiZc3/VI-Patch) documented memory access, color filter settings and how to adjust patches while the game is running.
 - [Eizovoid/gta-vi-ps5-patches](https://github.com/Eizovoid/gta-vi-ps5-patches) helped locate the cheat save lock and made it possible to recognize patches the player already has enabled.
 - OpenLeonidaLoader's research into the Scaleform movie registry and `OnAcquire` helped me put Cheats on the game's own phone.
+- [ScriptHook VI NativeDB](https://github.com/modpapi/scripthook-vi) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), via the [ViceHook 0.9.0 SDK](https://github.com/0x000NULL/vicehook/blob/v0.9.0/sdk/inc/natives.h), helped identify the pedestrian native IDs. The PS5 handler addresses and RELAX argument layout were checked in offline story mode. No SDK wrappers or game code are included.
 - [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) provides the toolchain, C runtime and console APIs the menu relies on.
 - [ragetools/vi-natives](https://github.com/ragetools/vi-natives) helped identify the game's model queries. [rage.tools](https://github.com/ragetools/rage.tools/tree/e3bc029af38ec8face86e20747595e8d213f22ec) provided filename spellings to check against the game's hashes.
 
