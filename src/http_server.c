@@ -253,9 +253,22 @@ static void handle_request(PhoneHttp *http, char *line, const char *headers, con
     if (status) {
         size_t n = http->status_cb
                        ? http->status_cb(http->ctx, body, sizeof(body))
-                       : (size_t)snprintf(body, sizeof(body), "{\"ok\":true,\"pin_required\":%s}\n",
+                       : (size_t)snprintf(body, sizeof(body), "{\"ok\":true,\"pin_required\":%s,\"active_effects\":[]}\n",
                                           pin_required ? "true" : "false");
-        send_body(http, "200 OK", "application/json", body, n);
+        // A failed bounded formatter must never send a partial JSON document.
+        send_body(http, "200 OK", "application/json", body, n ? n : HTTP_BODY_MAX);
+        return;
+    }
+    if (http->addon_cb && (!strncmp(path, "/flight/", 8) || !strncmp(path, "/physique/", 10))) {
+        body[0] = 0;
+        int code = http->addon_cb(http->ctx, method, path, body, sizeof(body));
+        const char *result = code == 200 ? "200 OK" : code == 400 ? "400 Bad Request" :
+                             code == 404 ? "404 Not Found" : code == 405 ? "405 Method Not Allowed" :
+                             code == 409 ? "409 Conflict" : code == 503 ? "503 Service Unavailable" :
+                             "500 Internal Server Error";
+        if (!body[0] || code == 500 || code == 503)
+            snprintf(body, sizeof(body), "{\"error\":\"%s\"}\n", result);
+        send_body(http, result, "application/json", body, strlen(body));
         return;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/trigger/actions") && http->trigger_catalog_cb) {

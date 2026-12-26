@@ -6,7 +6,7 @@ Select a screenshot to see it full size. These are 4K PS5 captures cropped to th
 
 ## From the home screen
 
-Press **D-pad Up**, select the wand where News used to be and press **Cross**. If a companion is running, **Add-Ons** appears first. Otherwise the menu starts with Instant Cheats.
+Press **D-pad Up**, select the wand where News used to be and press **Cross**. **Add-Ons** appears first with Flying Cars and Physique built in.
 
 | **The Cheats wand** | **Top of Cheats** | **Bottom of Cheats** |
 |:---:|:---:|:---:|
@@ -70,9 +70,9 @@ Set the time or season, then try one of the seven built-in color filters. Left a
 
 ## Add-ons
 
-Open **Cheats → Add-Ons** to see the mods the phone detected. Here, the green light beside Flying Cars means flight is on. The three sections inside are Flight Controls, Flight Tuning and Flight Presets.
+Open **Cheats → Add-Ons** to see the built-in controls and detected patches. Here, the green light beside Flying Cars means flight is on. The three sections inside are Flight Controls, Flight Tuning and Flight Presets.
 
-| **Detected add-ons** | **Flying Cars** |
+| **Add-Ons** | **Flying Cars** |
 |:---:|:---:|
 | <a href="screenshots/add-ons.png"><img src="screenshots/add-ons.png" alt="Flying Cars and Physique under Add-Ons" width="360"></a> | <a href="screenshots/flying-cars.png"><img src="screenshots/flying-cars.png" alt="Flight Controls, Flight Tuning and Flight Presets" width="360"></a> |
 

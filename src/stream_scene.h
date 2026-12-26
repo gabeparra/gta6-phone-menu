@@ -74,7 +74,7 @@ typedef struct {
     uint64_t actor, started, deadline, observe_until, retry_at;
     uint32_t duration_override_ms;
     unsigned resets;
-    bool requested;
+    bool requested, avatar_power;
     SceneAvatar target; // Immutable through preparation, swap and recovery.
     union {
         uint32_t weather;

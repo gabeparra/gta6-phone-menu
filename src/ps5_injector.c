@@ -273,7 +273,9 @@ bool ps5_prepare_ui_block(CaveUiBlock *ui, const HudCandidates *live)
 #include "boot_cave_blob.h"
 #include "game_cave_blob.h"
 
-_Static_assert(GAME_CAVE_BLOB_SIZE < 0xf000, "game cave must leave 4 KiB headroom");
+// Flight shares the existing four code pages. Keep a 2 KiB growth budget
+// without increasing the allocation or moving any of the RW blocks.
+_Static_assert(GAME_CAVE_BLOB_SIZE + 2048u <= CAVE_MAX_SIZE, "game cave must leave 2 KiB headroom");
 _Static_assert(GAME_CAVE_SCRIPT_HOOK_OFF < GAME_CAVE_BLOB_SIZE &&
                GAME_CAVE_UI_HOOK_OFF < GAME_CAVE_BLOB_SIZE &&
                GAME_CAVE_SHARED_IMM_OFF + 8 <= GAME_CAVE_BLOB_SIZE &&
@@ -596,7 +598,7 @@ static uint64_t find_zero_text_gap(const Ps5GameSession *s, size_t need_bytes, s
 static uint64_t resolve_target_sym(pid_t pid, const char *sym)
 {
     static const char *const libs[] = {
-        "libkernel_web.sprx", "libkernel.sprx", "libkernel_sys.sprx"
+        "libkernel_web.sprx", "libkernel.sprx", "libkernel_sys.sprx", "libScePad.sprx"
     };
     for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); ++i) {
         uint32_t h = 0;
@@ -705,7 +707,7 @@ static bool release_script(const Ps5GameSession *s, const PhoneShared *sh)
 static bool drain_stream(const Ps5GameSession *s, const PhoneShared *sh)
 {
     uint64_t addr = sh->stream_block_addr;
-    if (sh->version != PHONE_CAVE_VERSION || !sh->script_hook_active || !addr) return true;
+    if (sh->version < 2u || !sh->script_hook_active || !addr) return true;
     if (addr < UINT64_C(0x100000) || addr > UINT64_MAX - sizeof(StreamIpcBlock) ||
         (sh->is_mmap_cave && addr != sh->cave_addr + CAVE_STREAM_OFFSET)) return false;
     StreamIpcBlock b;
@@ -723,8 +725,12 @@ static bool drain_stream(const Ps5GameSession *s, const PhoneShared *sh)
                   b.vehicle_tag.seq != b.vehicle_tag.ack || b.toast_seq != b.toast_ack;
     for (unsigned i = 0; i < STREAM_IPC_MAX_TAGS; ++i)
         active |= b.tags[i].entity_type != 0;
-    for (unsigned i = 0; i < SP_COUNT; ++i)
+    for (unsigned i = 0; i < SP_MAILBOX_COUNT; ++i)
         active |= b.powers[i].deadline_us != 0 || b.requests[i].seq != b.powers[i].ack;
+    for (StreamPower id = SP_VEHICLE_CATAPULT; id < SP_COUNT; ++id) {
+        const ChaosSlot *q = &CHAOS_SLOT(&b, id);
+        active |= q->deadline_us != 0 || q->seq != q->ack;
+    }
     if (!active) return true;
     uint32_t stop = b.clear_seq + 1u;
     if (!raw_write(s, addr + offsetof(StreamIpcBlock, clear_seq), &stop, sizeof(stop))) return false;
@@ -766,7 +772,8 @@ static UnlinkResult unlink_got_chain_node(const Ps5GameSession *s, PhoneShared *
         if (ch.cave_addr != fn - GAME_CAVE_PAD_HOOK_OFF || (s->attached && s->cave_addr != ch.cave_addr) ||
             !raw_read(s, bh.shared_addr, &sh, sizeof(sh)) ||
             sh.cave_addr != ch.cave_addr || sh.cave_size != ch.cave_size ||
-            sh.shared_size != sizeof(sh) || (sh.version != 1u && sh.version != PHONE_CAVE_VERSION) ||
+            (sh.version < 1u || sh.version > PHONE_CAVE_VERSION) ||
+            sh.shared_size != (sh.version < 3u ? offsetof(PhoneShared, flight) : sizeof(sh)) ||
             !sh.cave_size || sh.cave_size > CAVE_MAX_SIZE)
             return NODE_BUSY;
         if (sh.is_mmap_cave && sh.version == 1u) {
@@ -952,6 +959,7 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
     uint64_t orig_pad = cur_got;
     uint64_t fn_time = resolve_target_sym(s->pid, "sceKernelGetProcessTime");
     uint64_t fn_mmap = resolve_target_sym(s->pid, "mmap");
+    uint64_t fn_vib = resolve_target_sym(s->pid, "scePadSetVibration");
 
     // Tier-1 fast path: clean zero gap in eboot .text padding + EOF .bss slack.
     if (!cave_addr) {
@@ -1009,10 +1017,12 @@ bool ps5_injector_find_and_attach(Ps5GameSession *s)
     init_sh.script_hook_active = 0u;
     init_sh.shared_size = (uint32_t)sizeof(PhoneShared);
     init_sh.is_mmap_cave = is_mmap_cave ? 1u : 0u;
+    init_sh.c_9 = 9.0f;
     init_sh.c_32 = 32.0f;
     init_sh.c_inv32 = 0.03125f;
     init_sh.c_zero = 0.0f;
     init_sh.primary_pad_handle = -1;
+    init_sh.fn_pad_set_vibration = fn_vib;
 
     if (!raw_write(s, shared_addr, &init_sh, sizeof(init_sh))) {
         set_err(s, "Failed writing PhoneShared at 0x%llx.", (unsigned long long)shared_addr);
@@ -1149,6 +1159,13 @@ void ps5_injector_detach(Ps5GameSession *s)
                 if (i >= 5 && raw_read(s, s->ui_block_addr + offsetof(CaveUiBlock, hud_hidden),
                                        &hidden, sizeof(hidden)) && hidden) break;
             }
+        }
+
+        if (s->shared_addr) {
+            uint32_t stop_ticks = 4u;
+            raw_write(s, s->shared_addr + offsetof(PhoneShared, rumble_stop_ticks),
+                      &stop_ticks, sizeof(stop_ticks));
+            usleep(20000);
         }
 
         // Unlink ONLY our own PHON node from the GOT chain so FLY6 (if chained above us) stays intact!
@@ -2342,6 +2359,11 @@ bool ps5_injector_write_stream_ipc_range(const Ps5GameSession *s, size_t offset,
     if (offset > sizeof(StreamIpcBlock) || len > sizeof(StreamIpcBlock) - offset)
         return false;
     return raw_write(s, s->stream_block_addr + offset, src, len);
+}
+
+bool ps5_read_resident(const Ps5GameSession *s, uint64_t va, void *dst, size_t len)
+{
+    return s && s->attached && va && dst && len && phys_rw(s, va, dst, len, false);
 }
 
 bool ps5_injector_read_mem(const Ps5GameSession *s, uint64_t va, void *dst, size_t len)

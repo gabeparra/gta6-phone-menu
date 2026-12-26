@@ -131,7 +131,7 @@ bool hud_prepare_field(UiCtx *c, CaveUiVal *field, bool multiline)
     if (!gfx->value && (!((UiMemberFn)(c->s->eboot_base + GTA6_RVA_UI_GET_MEMBER))(
         c->movie, shape->value, u->str[UI_STR_GRAPHICS], gfx, 0, 0) || !gfx->value)) return false;
     if (!field->value) {
-        // A retained HUD binding from an earlier load has a zero-filled, unused banner slot.
+        // A retained Beta 0.15 binding has a zero-filled, unused banner slot.
         if (field->type & 0x40) return false;
         if (!field->reserved0 && !field->reserved1) ui_val_init(field, 0, 0);
         if (!ui_create_add(c, root, UI_STR_TEXTFIELD, field)) return false;

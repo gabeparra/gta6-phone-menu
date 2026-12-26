@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { FRAME_TTL = 12, SNAP_RETRIES = 3 };
+enum { FRAME_TTL = 12, SNAP_RETRIES = 3, SNAP_GRACE_MISSES = 8 };
 #define IPC(field) offsetof(StreamIpcBlock, field)
 #define READ_GLOBAL(w, rva, value) read_at(w, (w)->ops.eboot_base, rva, &(value), sizeof(value))
 
@@ -24,6 +24,9 @@ static bool write_range(Ps5StreamWorld *w, size_t first, size_t end)
 static bool send_script_cmd(Ps5StreamWorld *w, uint32_t op, uint64_t arg0, uint64_t arg1)
 {
     StreamIpcBlock *b = &w->snap;
+    // Don't overwrite the identity or completion of a pending delete.
+    if (b->cmd_op == STREAM_CMD_DESPAWN_VEH && b->cmd_seq != b->cmd_ack &&
+        (!ps5_stream_refresh(w) || b->cmd_seq != b->cmd_ack)) return false;
     // An overlay or legacy one-shot must not replace a pending appearance command.
     if (b->cmd_seq != b->cmd_ack && b->cmd_op >= STREAM_CMD_PREPARE_DOG &&
         b->cmd_op <= STREAM_CMD_RELEASE_DOG && op != STREAM_CMD_RELEASE_DOG &&
@@ -39,21 +42,88 @@ static bool send_script_cmd(Ps5StreamWorld *w, uint32_t op, uint64_t arg0, uint6
     return false;
 }
 
+// The 10 KiB copy can straddle a complete tick, even if the sequence
+// embedded in its middle happens to be even. Sample both edges separately.
+bool ps5_stream_read_snapshot(Ps5StreamWorld *w, StreamIpcBlock *b)
+{
+    if (!w) return false;
+    if (b == &w->snap) w->snap_valid = false;
+    w->snap_contended = false;
+    if (!b || !w->has_script_hook || !w->ops.read_ipc || !w->ops.read_snap_seq) return false;
+    bool contended = false;
+    for (unsigned i = 0; i <= SNAP_RETRIES; ++i) {
+        uint32_t before, after;
+        if (!w->ops.read_snap_seq(w->ops.ctx, &before)) {
+            contended = false;
+            continue;
+        }
+        if (before & 1u) {
+            contended = true;
+            if (i < SNAP_RETRIES && w->ops.retry_pause) w->ops.retry_pause(w->ops.ctx);
+            continue;
+        }
+        if (!w->ops.read_ipc(w->ops.ctx, b)) {
+            contended = false;
+            continue;
+        }
+        if (b->snap_seq != before) {
+            contended = true;
+            if (i < SNAP_RETRIES && w->ops.retry_pause) w->ops.retry_pause(w->ops.ctx);
+            continue;
+        }
+        if (!w->ops.read_snap_seq(w->ops.ctx, &after)) {
+            contended = false;
+            continue;
+        }
+        if (after != before) {
+            contended = true;
+            if (i < SNAP_RETRIES && w->ops.retry_pause) w->ops.retry_pause(w->ops.ctx);
+            continue;
+        }
+        if (b->magic != STREAM_IPC_MAGIC || b->version != STREAM_IPC_VERSION || !b->ready)
+            return false;
+        if (b->cmd_op == STREAM_CMD_DESPAWN_VEH && b->cmd_ack == b->cmd_seq && b->cmd_ok &&
+            w->spawn_handle && (uint32_t)b->cmd_arg1 == w->spawn_handle && b->cmd_arg0 == w->spawn_ptr) {
+            // Older v8 scripts acknowledged submission. Only retire our
+            // handle after this generation has passed the pool check.
+            const DespawnCheck *job = &DESPAWN_CHECK(b);
+            if (job->handle == w->spawn_handle && job->ptr == w->spawn_ptr &&
+                (job->phase == DV_IDLE || job->phase >= DV_WATCH))
+                ps5_stream_track_spawn(w, 0, 0);
+        }
+        return true;
+    }
+    w->snap_contended = contended;
+    return false;
+}
+
 bool ps5_stream_refresh(Ps5StreamWorld *w)
 {
     w->snap_valid = false;
-    if (!w->active_in_gameplay || !w->has_script_hook || !w->ops.read_ipc) return false;
-    StreamIpcBlock *b = &w->snap;
-    for (unsigned i = 0; i <= SNAP_RETRIES; ++i) {
-        if (!w->ops.read_ipc(w->ops.ctx, b) || b->magic != STREAM_IPC_MAGIC ||
-            b->version != STREAM_IPC_VERSION || !b->ready) return false;
-        if (b->snap_seq & 1u) continue;
-        if (!b->script_ticks || !b->in_gameplay || !b->player_ped_ptr) return false;
-        if (b->veh_count > STREAM_IPC_MAX_VEHS) b->veh_count = STREAM_IPC_MAX_VEHS;
-        w->snap_valid = true;
-        return true;
+    if (!w->active_in_gameplay) {
+        w->last_snap_valid = false;
+        w->snap_miss_streak = 0;
+        return false;
     }
-    return false;
+    if (!ps5_stream_read_snapshot(w, &w->snap)) {
+        if (!w->snap_contended) {
+            w->last_snap_valid = false;
+            w->snap_miss_streak = 0;
+        }
+        return false;
+    }
+    StreamIpcBlock *b = &w->snap;
+    if (!b->script_ticks || !b->in_gameplay || !b->player_ped_ptr) {
+        w->last_snap_valid = false;
+        w->snap_miss_streak = 0;
+        return false;
+    }
+    if (b->veh_count > STREAM_IPC_MAX_VEHS) b->veh_count = STREAM_IPC_MAX_VEHS;
+    w->last_snap = *b;
+    w->last_snap_valid = true;
+    w->snap_miss_streak = 0;
+    w->snap_valid = true;
+    return true;
 }
 
 static ScenePoint point(const float p[3])
@@ -78,7 +148,13 @@ static bool player(void *ctx, ScenePlayer *out)
     if (!w->active_in_gameplay || !w->session_actor) return false;
     // CHANGE_PLAYER_PED replaces the entity during a swap, but the actor stays the same.
     if (w->has_script_hook) {
-        if (!ps5_stream_refresh(w)) return false;
+        if (!ps5_stream_refresh(w)) {
+            if (!w->snap_contended || !w->last_snap_valid || w->snap_miss_streak >= SNAP_GRACE_MISSES)
+                return false;
+            ++w->snap_miss_streak;
+            w->snap = w->last_snap;
+            w->snap_valid = true;
+        }
         const StreamIpcBlock *b = &w->snap;
         *out = (ScenePlayer){w->session_actor, point(b->player_pos), point(b->player_fwd),
                              b->player_on_foot != 0, b->player_dry != 0};
@@ -607,6 +683,11 @@ void ps5_stream_world_sync(Ps5StreamWorld *w, bool want_scan, bool in_gameplay)
     }
     w->active_in_gameplay = in_gameplay;
     w->snap_valid = false;
+    if (!in_gameplay || !w->has_script_hook) {
+        w->last_snap_valid = false;
+        w->snap_miss_streak = 0;
+        w->snap_contended = false;
+    }
     if (!w->has_script_hook) return;
     if (want_scan != w->want_scan) {
         w->snap.want_scan = want_scan;
@@ -622,14 +703,22 @@ static bool clear_powers(void *ctx)
     w->snap.clear_seq = next ? next : 1u;
     if (!write_range(w, IPC(clear_seq), IPC(clear_ack))) return false;
     w->clear_seq = w->snap.clear_seq;
+    // The script drains live frames. Discard unpublished frames too, so a
+    // retry after the clear acknowledgement cannot restart the last scene.
+    w->motions_dirty = w->lights_dirty = false;
+    w->motion_count = w->light_count = w->staged_scene_fx = 0;
+    // A hurricane may have temporarily replaced a timed weather trigger.
+    // On panic the script releases both pins. Never reissue the original.
+    w->pinned_weather = 0;
+    w->last_snap_valid = false;
+    w->snap_miss_streak = 0;
     return true;
 }
 
 bool ps5_stream_world_clear_pending(Ps5StreamWorld *w)
 {
     return w->has_script_hook && w->clear_seq &&
-           (!w->ops.read_ipc || !w->ops.read_ipc(w->ops.ctx, &w->snap) ||
-            w->snap.clear_ack != w->clear_seq);
+           (!ps5_stream_read_snapshot(w, &w->snap) || w->snap.clear_ack != w->clear_seq);
 }
 
 void ps5_stream_world_keep_flags(Ps5StreamWorld *w, uint32_t flags)
@@ -662,17 +751,38 @@ bool ps5_stream_garage(Ps5StreamWorld *w, unsigned op, uint64_t ptr, uint32_t ha
 bool ps5_stream_world_power(Ps5StreamWorld *w, StreamPower id, uint32_t duration_ms, uint32_t value)
 {
     // The daemon owns scene transitions and disk-backed spawns.
-    if (!w || (unsigned)id >= SP_COUNT || id == SP_SWAP_ANIMAL || id == SP_POSSESS_NEAREST ||
-        id == SP_RESTORE_PROTAGONIST || id == SP_SPAWN_GARAGE_CAR || !ps5_stream_refresh(w)) return false;
+    if (!w || (unsigned)id >= SP_COUNT || !ps5_stream_refresh(w)) return false;
     StreamIpcBlock *b = &w->snap;
+    if (b->clear_ack != b->clear_seq) return false;
+    if (id >= SP_VEHICLE_CATAPULT) {
+        ChaosSlot *q = &CHAOS_SLOT(b, id);
+        if (q->seq != q->ack) return false;
+        if (id == SP_VEHICLE_CATAPULT) {
+            if (duration_ms || b->player_on_foot || value < CATAPULT_MIN || value > CATAPULT_MAX)
+                return false;
+        } else if (id == SP_TRAFFIC_TURBO) {
+            if (duration_ms && (value < TURBO_MIN || value > TURBO_MAX)) return false;
+        } else if (value) return false;
+        q->duration_ms = duration_ms > CHAOS_MAX_MS ? CHAOS_MAX_MS : (uint16_t)duration_ms;
+        q->value = (uint16_t)value;
+        size_t start = (uint8_t *)q - (uint8_t *)b;
+        size_t seq = start + offsetof(ChaosSlot, seq);
+        if (!write_range(w, start, seq)) return false;
+        ++q->seq;
+        return write_range(w, seq, seq + sizeof(q->seq));
+    }
+    if (id >= SP_MAILBOX_COUNT) return false;
     PowerRequest *req = &b->requests[id];
-    if (b->clear_ack != b->clear_seq || req->seq != b->powers[id].ack) return false;
+    if (req->seq != b->powers[id].ack) return false;
     if ((id == SP_VEHICLE_WRAP && value >= WRAP_COUNT) ||
         (id == SP_VEHICLE_STANCE && value >= STANCE_COUNT) ||
         (id == SP_SCREEN_GRADING && value >= GRADE_COUNT) ||
         (id == SP_TOP_SPEED_BOOST && duration_ms && (!value || value > 100)) ||
         (id == SP_SYNC_CLOCK && value >= 1440)) return false;
     if (id == SP_CAR_TRICK && value >= TRICK_COUNT) return false;
+    if (id == SP_MOON_GRAVITY && duration_ms > 60000u) duration_ms = 60000u;
+    if (id >= SP_SHOCKWAVE && id <= SP_VEHICLE_SPINOUT &&
+        (duration_ms || !valid_chaos_value(id, value))) return false;
     if (id == SP_SLOW_MOTION && duration_ms) {
         float scale;
         memcpy(&scale, &value, sizeof(scale));
@@ -980,10 +1090,39 @@ bool ps5_stream_world_tag_vehicle(Ps5StreamWorld *w, uint64_t ptr, uint32_t hand
     return write_range(w, seq, seq + sizeof(q->seq));
 }
 
+void ps5_stream_track_spawn(Ps5StreamWorld *w, uint64_t ptr, uint32_t handle)
+{
+    w->spawn_known = true;
+    w->spawn_ptr = ptr;
+    w->spawn_handle = handle;
+}
+
 bool ps5_stream_world_despawn_vehicle(Ps5StreamWorld *w, uint64_t veh_ptr)
 {
-    if (!w || !w->has_script_hook || !w->active_in_gameplay) return false;
-    if (!veh_ptr && (!w->snap_valid && !ps5_stream_refresh(w))) return false;
+    if (!w || !ps5_stream_refresh(w) || w->snap.cmd_seq != w->snap.cmd_ack ||
+        w->snap.clear_ack != w->snap.clear_seq) return false;
+    if (!veh_ptr && w->spawn_known) {
+        uint64_t ptr = w->spawn_ptr;
+        uint32_t handle = w->spawn_handle;
+        if (!ptr || !handle) {
+            // The script positively identified a returning last ride.
+            // Never redirect a duplicate end to the current last vehicle.
+            const DespawnCheck *job = &DESPAWN_CHECK(&w->snap);
+            if (job->phase != DV_RETURNED || w->snap.script_us >= job->until_us ||
+                !job->ptr || !job->handle) return false;
+            ptr = job->ptr;
+            handle = job->handle;
+        }
+        // Low word identifies this spawn. High word bounds the grace
+        // period for the engine to detach a just-exited player from a seat.
+        uint64_t ticket = (w->snap.script_us << 32) | handle;
+        return send_script_cmd(w, STREAM_CMD_DESPAWN_VEH, ptr, ticket);
+    }
+    if (!veh_ptr && !w->snap.last_veh_ptr) {
+        unsigned i = 0;
+        while (i < STREAM_IPC_MAX_TAGS && w->snap.tags[i].entity_type != GTA6_HANDLE_TYPE_VEHICLE) ++i;
+        if (i == STREAM_IPC_MAX_TAGS) return false;
+    }
     return send_script_cmd(w, STREAM_CMD_DESPAWN_VEH, veh_ptr, 0u);
 }
 

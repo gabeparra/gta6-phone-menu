@@ -3,10 +3,42 @@
 static void put32(void *where, uint32_t value) { memcpy(where, &value, sizeof(value)); }
 static void put64(void *where, uint64_t value) { memcpy(where, &value, sizeof(value)); }
 
+static unsigned wave_calls;
+static bool record_wave(uint64_t rva, uint64_t *args, uint32_t n, uint64_t *ret)
+{
+    (void)ret;
+    if (rva == GTA6_NAT_GET_SCRIPT_PED) return false;
+    static const uint64_t order[] = {
+        GTA6_NAT_GET_VEH_PED_IS_IN, GTA6_NAT_CLEAR_PED_TASKS, GTA6_NAT_SET_PED_CAN_RAGDOLL,
+        GTA6_NAT_SET_ENT_COORDS, GTA6_NAT_ACTIVATE_PHYSICS, GTA6_NAT_SET_ENT_VELOCITY,
+        GTA6_NAT_SET_ANGULAR_VELOCITY
+    };
+    unsigned count = sizeof(order) / sizeof(order[0]);
+    unsigned i = wave_calls / count;
+    CHECK(i < 2 && rva == order[wave_calls % count]);
+    CHECK(n >= 2 && args[0] == 3 + i && args[1] == ambient_guid_hi);
+    ++wave_calls;
+    if (rva == GTA6_NAT_SET_ENT_COORDS) {
+        float pos[3];
+        read_pos(&shared, animals[i], pos);
+        CHECK(n == 8 && args[2] == pack_f32_pair(pos[0], pos[1]));
+        CHECK(args[3] == f32_bits(pos[2] + 3) && args[4] == GTA6_KEEP_HEADING_BITS);
+        CHECK(!args[5] && !args[6] && !args[7]);
+        return true;
+    }
+    if (rva == GTA6_NAT_SET_ENT_VELOCITY)
+        CHECK(n == 4 && args[2] == pack_f32_pair(i ? -6 : 6, 8) && args[3] == f32_bits(5));
+    if (rva == GTA6_NAT_SET_ANGULAR_VELOCITY) {
+        CHECK(n == 4 && args[2] == pack_f32_pair(-4, i ? -3 : 3) && !args[3]);
+        return true;
+    }
+    return false;
+}
+
 static void check_actors(void)
 {
     _Alignas(16) uint8_t pool[0x28] = {0}, human[0x270] = {0};
-    uint32_t flags = 0x1ffff;
+    uint32_t flags[2] = {0x1ffff, 0x1ffff};
     uint8_t states[4] = {0, 0, 0, 5};
     uint64_t original[2] = {1,0}, borrowed[2] = {3,0};
     ipc.player_model = GTA6_STORY_MODEL_A;
@@ -35,7 +67,78 @@ static void check_actors(void)
     CHECK(!model_command(&shared, &ipc, ped, original, true));
     ipc.guard_count = 0;
     CHECK(!model_command(&shared, &ipc, ped, original, true)); // no on-foot candidate
+    // Both waves share the possession filters without taking over the GUID.
+    put32(animals[0] + 0x70, f32_bits(8));
+    unsigned before_fx = fx, before_v = velocity;
+    post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
+    tick(false); // in a car
     in_vehicle = 0;
+    ipc.guard_count = 1;
+    post(SP_SHOCKWAVE, 0, (15u << 16) | 100u);
+    tick(false); // donor guard
+    traffic_power(&shared, &ipc, ipc.player_pos, ipc.player_fwd);
+    ipc.guard_count = 0;
+    put32(animals[0] + GTA6_ENT_POP_FLAGS_OFF, 6u << 18);
+    post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
+    tick(false); // protected
+    put32(animals[0] + GTA6_ENT_POP_FLAGS_OFF, 0);
+    put32(animals[0] + 0x70, f32_bits(16));
+    post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
+    tick(false); // out of range
+    CHECK(fx == before_fx && velocity == before_v && !tasks_cleared && !ragdoll_enabled);
+    // Even an ambient-looking player, a stale pad snapshot or a borrowed
+    // protagonist must not receive any task, physics or area effects.
+    CHECK(!scan_peds(&shared, &ipc, animals[0], 15u << 16));
+    shared.ped_ptr = (uintptr_t)animals[0];
+    CHECK(!scan_peds(&shared, &ipc, ped, 20u << 16));
+    shared.ped_ptr = (uintptr_t)ped;
+    shared.ped_handle = handle_of(animals[0]);
+    CHECK(!scan_peds(&shared, &ipc, ped, 20u << 16));
+    shared.ped_handle = handle_of(ped);
+    ipc.legacy_owner[0] = 3;
+    CHECK(!scan_peds(&shared, &ipc, ped, 20u << 16));
+    ipc.legacy_owner[0] = 1;
+    ipc.orig_guid[0] = 3;
+    CHECK(!scan_peds(&shared, &ipc, ped, 20u << 16));
+    ipc.orig_guid[0] = 0;
+    // Two patrons, one just 1.25 m away. Only the two exact GUIDs may be hit.
+    put32(animals[0] + 0x70, f32_bits(0.75f));
+    put32(animals[0] + 0x74, f32_bits(1));
+    memcpy(animals[1], animals[0], sizeof(animals[1]));
+    put32(animals[1] + 0x70, f32_bits(-3));
+    put32(animals[1] + 0x74, f32_bits(4));
+    put32(animals[1] + 0x78, f32_bits(1.5f));
+    put32(pool + GTA6_POOL_CAP_OFF, 2);
+    ambient_guid_hi = UINT64_C(0x76543210fedcba98);
+    extra_native = record_wave;
+    post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
+    tick(false);
+    CHECK(wave_calls == 14 && fx == before_fx && velocity == before_v + 2);
+    CHECK(tasks_cleared == 2 && ragdoll_enabled == 2);
+    extra_native = NULL;
+    ambient_guid_hi = 0;
+    put32(pool + GTA6_POOL_CAP_OFF, 1);
+    memset(animals[1], 0, sizeof(animals[1]));
+    put32(animals[0] + 0x74, 0);
+    put32(animals[0] + 0x70, f32_bits(8));
+    post(SP_SHOCKWAVE, 0, (15u << 16) | 100u);
+    tick(false);
+    traffic_power(&shared, &ipc, ipc.player_pos, ipc.player_fwd);
+    tick(false);
+    CHECK(fx == before_fx + 1 && velocity == before_v + 3 && !ipc.dog_guid[0]);
+    CHECK(tasks_cleared == 2 && ragdoll_enabled == 2);
+    CHECK(!ipc.powers[SP_NPC_RAGDOLL_WAVE].deadline_us && !ipc.powers[SP_SHOCKWAVE].deadline_us);
+    // Same direction as the close target, now 10 m away. Only Shockwave used an area effect.
+    put32(animals[0] + 0x70, f32_bits(6));
+    put32(animals[0] + 0x74, f32_bits(8));
+    wave_calls = 0;
+    extra_native = record_wave;
+    post(SP_NPC_RAGDOLL_WAVE, 0, 15u << 16);
+    tick(false);
+    extra_native = NULL;
+    CHECK(wave_calls == 7 && fx == before_fx + 1 && velocity == before_v + 4 && ipc.wave_far_hits == 2);
+    fx = before_fx;
+    velocity = before_v;
     CHECK(model_command(&shared, &ipc, ped, original, true));
     in_vehicle = 2;
     CHECK(ipc.dog_loaded && ipc.dog_guid[0] == 3 && !spawned);
@@ -392,7 +495,7 @@ static void check_stop(void)
     CHECK(guard);
     tick(true);
     CHECK(!created && !rendering && !grade && !guard && !police && !ipc.aim.held[0]);
-    for (int i = 0; i < SP_COUNT; ++i)
+    for (int i = 0; i < SP_MAILBOX_COUNT; ++i)
         CHECK(!ipc.powers[i].deadline_us && ipc.powers[i].ack == ipc.requests[i].seq);
     unsigned stopped = calls;
     tick(false);

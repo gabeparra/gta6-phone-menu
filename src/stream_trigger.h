@@ -23,6 +23,14 @@ extern const char *const stream_wraps[WRAP_COUNT];
 extern const char *const stream_grades[GRADE_COUNT];
 extern const StreamPowerSpec stream_power_specs[SP_COUNT];
 
+// Shared by HTTP and the phone. Strength is in hundredths, radius in metres.
+uint32_t stream_chaos_value(StreamPower id, float strength, float radius);
+unsigned stream_active_count(const StreamEffects *s, const StreamIpcBlock *snapshot, uint64_t now_ms);
+// Append the public active_effects field and close a JSON object after the
+// checked snprintf prefix. No request text or credentials enter this field.
+size_t stream_finish_status(const StreamEffects *s, const StreamIpcBlock *snapshot,
+                            uint64_t now_ms, char *out, size_t cap, int prefix);
+
 typedef struct {
     const char *text;
     int font_size;
@@ -54,6 +62,7 @@ typedef struct {
     bool (*skydive)(void *ctx, float height_m);
     bool (*tp_waypoint)(void *ctx);
     bool (*heal_player)(void *ctx);
+    bool (*addon)(void *ctx, bool flight, const char *path);
     bool (*creator)(void *ctx, CreatorAction op, unsigned value, const char *text);
     bool (*power)(void *ctx, StreamPower power, uint32_t duration_ms, uint32_t value);
 } StreamTriggerOps;
@@ -94,7 +103,7 @@ typedef struct {
     float param_strength, param_radius;
 } StreamTriggerReq;
 
-// Parse a local HTTP POST /trigger JSON envelope into req.
+// Parse a GiftBridge Studio POST /trigger JSON envelope into req.
 bool stream_trigger_parse(const char *json, StreamTriggerReq *req);
 
 // Validate and dispatch a POST /trigger request. Returns response JSON length, or 0 if refused.
@@ -102,7 +111,7 @@ size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, ui
                                StreamPlaneFn plane, void *plane_ctx, const char *json_body,
                                char *out, size_t cap);
 
-// Extended capability catalog JSON for GET /trigger/actions discovery.
+// Extended capability catalog JSON for GET /trigger/actions (GiftBridge Beta discovery).
 size_t stream_trigger_catalog_json(const StreamEffects *s, bool has_script_hook, char *out, size_t cap);
 
 #endif

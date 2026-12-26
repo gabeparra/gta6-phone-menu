@@ -58,8 +58,14 @@ static bool ped_on_foot(uint64_t base, const uint64_t guid[2])
     return !(ret[0] | ret[1]);
 }
 
+static void wave_hit(uint64_t base, const uint64_t guid[2], const float pos[3],
+                     float dx, float dy, unsigned strength, bool pedestrian);
+
+// The possession scan already verifies live ambient humans, excludes guards
+// and story actors, and resolves each GUID before checking vehicle occupancy.
+// A wave uses those same filters without acquiring or changing actor ownership.
 static __attribute__((noinline))
-bool nearest_ped(PhoneShared *s, StreamIpcBlock *st, const uint8_t *player)
+bool scan_peds(PhoneShared *s, StreamIpcBlock *st, const uint8_t *player, uint32_t wave)
 {
     uint64_t base = s->eboot_base;
     const uint8_t *pool = *(uint8_t *const *)(base + GTA6_RVA_PED_POOL_PTR);
@@ -74,7 +80,9 @@ bool nearest_ped(PhoneShared *s, StreamIpcBlock *st, const uint8_t *player)
         !vma_r(s, (uintptr_t)flags, 4u * count)) return false;
     float pos[3], here[3];
     read_pos(s, player, here);
-    float best = scalar(225);
+    unsigned radius = wave ? wave >> 16 : 15;
+    float best = scalar(radius * radius);
+    unsigned hits = 0;
     bool found = false;
     for (unsigned i = 0; i < count; ++i) {
         if ((flags[i] & 0x1ffffu) != 0x1ffffu) continue;
@@ -84,16 +92,28 @@ bool nearest_ped(PhoneShared *s, StreamIpcBlock *st, const uint8_t *player)
         float x = pos[0]-here[0], y = pos[1]-here[1], z = pos[2]-here[2];
         float d = x*x + y*y + z*z;
         if (d < best && eligible_ped(s, st, ent, states)) {
+            // The controlled ped can change between the pad and script snapshots.
+            // Exclude both identities, including a second view of the same handle.
+            if (wave && ((uintptr_t)ent == s->ped_ptr || handle_of(ent) == s->ped_handle ||
+                         handle_of(ent) == handle_of(player))) continue;
             uint64_t candidate[2] = {0, 0};
             ((GetGuidFn)(base + GTA6_RVA_GET_ENTITY_GUID))(ent, candidate, 0);
+            if (wave && (((wave & 0xffffu) && d < scalar(9)) || same_owner(candidate, st->legacy_owner) ||
+                         same_owner(candidate, st->dog_guid) || same_owner(candidate, st->orig_guid))) continue;
             if (resolve_guid(base, candidate) != ent || !ped_on_foot(base, candidate)) continue;
+            if (wave) {
+                wave_hit(base, candidate, pos, x, y, wave & 0xffffu, true);
+                if (!(wave & 0xffffu) && x*x + y*y >= scalar(16)) ++st->wave_far_hits;
+                if (++hits == 6) break;
+                continue;
+            }
             st->dog_guid[0] = candidate[0];
             st->dog_guid[1] = candidate[1];
             found = true;
             best = d;
         }
     }
-    return found;
+    return found || hits;
 }
 
 static __attribute__((noinline))
@@ -213,7 +233,7 @@ bool model_command(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped,
         st->orig_model_hash = st->player_model;
         st->dog_model_hash = target;
         if (borrow) {
-            if (!nearest_ped(s, st, ped)) {
+            if (!scan_peds(s, st, ped, 0)) {
                 release_dog(s, st);
                 return false;
             }

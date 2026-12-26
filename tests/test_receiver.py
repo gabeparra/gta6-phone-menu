@@ -98,6 +98,92 @@ class Receiver(unittest.TestCase):
         self.assertTrue(self.step(50)["storm"])
         self.assertTrue(self.call("/shutdown", method="PUT")["shutdown"])
 
+    def test_deck_timers_and_panic(self):
+        self.open("--modules")
+        self.assertEqual(self.call("/status")["active_effects"], [])
+        catalog = {a["id"]: a for a in self.call("/trigger/actions")["actions"]}
+        for action, en, pt, params in (
+            ("clear_all", "All Clear", "Limpar tudo", []),
+            ("shockwave", "Shockwave blast", "Onda de choque", ["strength", "radius"]),
+            ("npc_ragdoll_wave", "Ragdoll wave", "Onda de quedas", ["radius"]),
+            ("vehicle_spinout", "Car spinout", "Rodopio no carro", ["strength"]),
+            ("moon_gravity", "Moon gravity", "Gravidade lunar", []),
+        ):
+            self.assertEqual(catalog[action], dict(id=action, label=en, labelPt=pt, params=params))
+            self.call("/trigger", 401, "POST", {"action": action}, {})
+            self.call("/trigger", 401, "POST", {"action": action}, {"X-GiftBridge-Pin": "000000"})
+            self.assertEqual(self.call("/trigger", 200, "POST", {"action": action})["accepted"], action)
+        # Instant impulses do not create countdowns. A malicious sender can't
+        # inject a label or reflect a PIN through unauthenticated status.
+        self.call("/trigger", 200, "POST", {"action": "slow_motion", "durationMs": 3456,
+                                          "sender": '"<tag>\n' + self.pin})
+        self.call("/trigger", 200, "POST", {"action": "vortex", "durationMs": 30000})
+        status = self.step(1234)
+        self.assertNotIn(self.pin, json.dumps(status))
+        self.assertEqual(status["stream"]["active"], "vortex")
+        timers = {a["id"]: a for a in status["active_effects"]}
+        self.assertEqual(len(status["active_effects"]), 3)
+        for action, total in (("slow_motion", 3456), ("moon_gravity", 15000), ("vortex", 30000)):
+            expected = {k: catalog[action][k] for k in ("id", "label", "labelPt")}
+            self.assertEqual(timers[action], dict(expected, remaining_ms=total-1234, total_ms=total))
+        self.call("/trigger", 200, "POST", {"action": "vortex", "durationMs": 3000})
+        boosted = self.step(2222)
+        self.assertEqual([a["id"] for a in boosted["active_effects"]], ["vortex", "moon_gravity"])
+        self.assertEqual(boosted["active_effects"][0]["total_ms"], 33000)
+        self.assertEqual(boosted["active_effects"][0]["remaining_ms"], 33000-3456)
+        self.call("/trigger", 401, "POST", {"action": "clear_all"}, {})
+        self.assertEqual(self.call("/status"), boosted)
+        for action in ("clear_all", "clear"):
+            self.call("/trigger", 200, "POST", {"action": "moon_gravity", "durationMs": 999999})
+            self.assertEqual(self.call("/status")["active_effects"][-1]["total_ms"], 60000)
+            self.call("/trigger", 200, "POST", {"action": action})
+            status = self.call("/status")
+            self.assertEqual(status["active_effects"], [])
+            self.assertTrue(status["pin_required"] and status["restored"])
+        self.call("/trigger", 200, "POST", {"action": "clear_all"})
+
+    def test_road_powers(self):
+        self.open("--modules")
+        catalog = {a["id"]: a for a in self.call("/trigger/actions")["actions"]}
+        for action, en, pt, params in (
+            ("vehicle_catapult", "Sky launch car", "Catapultar carro", ["height"]),
+            ("traffic_turbo", "Turbo traffic", "Transito turbo", ["speed"]),
+            ("crowd_frenzy", "Crowd panic", "Panico na rua", []),
+            ("storm_burst", "Lightning storm burst", "Tempestade relampago", []),
+        ):
+            self.assertEqual(catalog[action], dict(id=action, label=en, labelPt=pt, params=params))
+            self.call("/trigger", 401, "POST", {"action": action}, {})
+            self.call("/trigger", 200, "POST", {"action": action})
+        timers = self.step(11000)["active_effects"]
+        self.assertEqual([(a["id"], a["total_ms"], a["remaining_ms"]) for a in timers],
+                         [("traffic_turbo", 12000, 1000), ("crowd_frenzy", 12000, 1000),
+                          ("storm_burst", 15000, 4000)])
+        self.assertEqual([a["id"] for a in self.step(1000)["active_effects"]], ["storm_burst"])
+        self.call("/trigger", 200, "POST", {"action": "storm_burst", "phase": "end"})
+        self.assertEqual(self.call("/status")["active_effects"], [])
+        for action in ("traffic_turbo", "crowd_frenzy", "storm_burst", "moon_gravity", "slow_motion"):
+            self.call("/trigger", 200, "POST", {"action": action, "durationMs": 10000001})
+        totals = {a["id"]: a["total_ms"] for a in self.call("/status")["active_effects"]}
+        self.assertEqual(totals, dict(traffic_turbo=60000, crowd_frenzy=60000, storm_burst=60000,
+                                      moon_gravity=60000, slow_motion=120000))
+        self.call("/trigger", 200, "POST", {"action": "clear_all"})
+        self.assertEqual(self.step(1)["active_effects"], [])
+
+    def test_scene_timers(self):
+        self.open()
+        for action, total in (("hurricane", 15000), ("meteor-traffic", 8000),
+                              ("vortex", 8000), ("water", 10000), ("dog", 12000)):
+            self.fire(action)
+            start = self.call("/status")["active_effects"]
+            self.assertEqual(len(start), 1)
+            self.assertEqual((start[0]["id"], start[0]["remaining_ms"], start[0]["total_ms"]),
+                             (action, total, total))
+            status = self.step(500)
+            self.assertTrue(0 < status["active_effects"][0]["remaining_ms"] < total)
+            self.call("/trigger", 200, "POST", {"action": "clear_all"})
+            self.assertEqual(self.call("/status")["active_effects"], [])
+            self.assertTrue(self.step(2500)["restored"])
+
     def test_unbound(self):
         self.open("--plane-only")
         self.assertEqual([a["id"] for a in self.call("/actions")["actions"]], ["plane"])

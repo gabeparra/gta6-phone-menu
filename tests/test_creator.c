@@ -23,6 +23,12 @@ static bool unreadable;
 static size_t reject = SIZE_MAX;
 static char catalog[32256];
 
+static bool read_snap_seq(void *ctx, uint32_t *seq)
+{
+    *seq = ((StreamIpcBlock *)ctx)->snap_seq;
+    return !unreadable;
+}
+
 static bool read_ipc(void *ctx, StreamIpcBlock *out)
 {
     CHECK(ctx == &b);
@@ -205,7 +211,7 @@ static void test_jobs(void)
 
 int main(void)
 {
-    const Ps5StreamOps ops = {.ctx = &b, .read_ipc = read_ipc, .write_ipc_range = write_ipc};
+    const Ps5StreamOps ops = {.ctx = &b, .read_snap_seq = read_snap_seq, .read_ipc = read_ipc, .write_ipc_range = write_ipc};
     ps5_stream_world_init(&world, &ops, true);
     ps5_stream_world_sync(&world, false, true);
     CHECK(stream_bind(&effects, &world.host));

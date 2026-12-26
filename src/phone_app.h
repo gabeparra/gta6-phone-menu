@@ -113,6 +113,7 @@ typedef enum {
 
 typedef struct {
     bool available;
+    unsigned active_count;
     int super_jump_tier;        // 0=Off, 1=6m, 2=12m, 3=20m
     bool never_wanted;
     bool no_ragdoll;
@@ -177,6 +178,7 @@ typedef struct {
     uint32_t ui_revision;
     int trick_index, slow_percent, animal_count;
     int animal, wrap, stance, grade, boost_percent, garage_slot;
+    int catapult_height, traffic_speed;
     int prop, build_slot, place, location_slot, banner, cue;
     bool dirty;
     uint64_t last_home_draw_us;

@@ -5,6 +5,7 @@
 #include "teleports.h"
 #include <ctype.h>
 #include <math.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,14 @@ const StreamPowerSpec stream_power_specs[SP_COUNT] = {
     [SP_BLACKOUT] = {"blackout", "Blackout", "Apagão", "[]", PG_WORLD, 15000u},
     [SP_FIREWORKS] = {"fireworks", "Fireworks", "Fogos de artifício", "[]", PG_CHAOS, 5000u},
     [SP_RAINING_ANIMALS] = {"raining_animals", "Raining dogs", "Chuva de cachorros", "[\"count\"]", PG_CHAOS, 15000u},
+    [SP_SHOCKWAVE] = {"shockwave", "Shockwave blast", "Onda de choque", "[\"strength\",\"radius\"]", PG_CHAOS, 0u},
+    [SP_NPC_RAGDOLL_WAVE] = {"npc_ragdoll_wave", "Ragdoll wave", "Onda de quedas", "[\"radius\"]", PG_CHAOS, 0u},
+    [SP_VEHICLE_SPINOUT] = {"vehicle_spinout", "Car spinout", "Rodopio no carro", "[\"strength\"]", PG_CHAOS, 0u},
+    [SP_VEHICLE_CATAPULT] = {"vehicle_catapult", "Sky launch car", "Catapultar carro", "[\"height\"]", PG_CHAOS, 0u},
+    [SP_TRAFFIC_TURBO] = {"traffic_turbo", "Turbo traffic", "Transito turbo", "[\"speed\"]", PG_CHAOS, 12000u},
+    [SP_CROWD_FRENZY] = {"crowd_frenzy", "Crowd panic", "Panico na rua", "[]", PG_CHAOS, 12000u},
+    [SP_STORM_BURST] = {"storm_burst", "Lightning storm burst", "Tempestade relampago", "[]", PG_CHAOS, 15000u},
+    [SP_MOON_GRAVITY] = {"moon_gravity", "Moon gravity", "Gravidade lunar", "[]", PG_CHAOS, 15000u},
     [SP_SWAP_ANIMAL] = {"swap_animal", "Swap animal", "Virar animal", "[\"animal\"]", PG_MODELS, 12000u},
     [SP_POSSESS_NEAREST] = {"possess_nearest", "Possess nearest", "Controlar pedestre", "[]", PG_MODELS, 15000u},
     [SP_RESTORE_PROTAGONIST] = {"restore_protagonist", "Restore hero", "Voltar ao protagonista", "[]", PG_MODELS, 0u},
@@ -284,6 +293,8 @@ static const char *parse_params_obj(const char *p, StreamTriggerReq *req)
             req->has_enabled = true;
             req->param_enabled = *p == 't';
             p += req->param_enabled ? 4 : 5;
+        } else if (!strcmp(key, "value") && *p == '"') {
+            p = parse_string(p, req->value, sizeof(req->value));
         } else if (!strcmp(key, "weather") && *p == '"') {
             p = parse_string(p, req->param_weather, sizeof(req->param_weather));
         } else if (!strcmp(key, "text") && *p == '"') {
@@ -359,16 +370,13 @@ static const char *parse_params_obj(const char *p, StreamTriggerReq *req)
                 if (!ok || trick != 360) return NULL;
                 memcpy(req->param_trick, "360", 4);
             }
-        } else if (!strcmp(key, "height") && (*p == '-' || isdigit((unsigned char)*p))) {
+        } else if (!strcmp(key, "height") || !strcmp(key, "speed")) {
             bool ok = false;
             float v = 0.0f;
             p = parse_float_val(p, &v, &ok);
-            if (ok && v > 0.0f) req->param_height = v;
-        } else if (!strcmp(key, "speed") && (*p == '-' || isdigit((unsigned char)*p))) {
-            bool ok = false;
-            float v = 0.0f;
-            p = parse_float_val(p, &v, &ok);
-            if (ok && v > 0.0f) req->param_speed = v;
+            if (!ok || !isfinite(v)) return NULL;
+            if (!strcmp(key, "height")) req->param_height = v;
+            else req->param_speed = v;
         } else if (!strcmp(key, "stars") && (*p == '-' || isdigit((unsigned char)*p))) {
             bool ok = false;
             int v = -1;
@@ -528,10 +536,14 @@ bool stream_trigger_parse(const char *json, StreamTriggerReq *req)
         } else if (!strcmp(key, "phase") && *p == '"') {
             p = parse_string(p, req->phase, sizeof(req->phase));
         } else if (!strcmp(key, "durationMs") && isdigit((unsigned char)*p)) {
-            bool ok = false;
-            int v = 0;
-            p = parse_int_val(p, &v, &ok);
-            if (ok && v > 0) req->duration_ms = (uint32_t)v;
+            // Saturate before narrowing. Individual actions apply their own
+            // caps, including values too large for long or even double.
+            const char *end = skip_number(p);
+            char *parsed;
+            double ms = strtod(p, &parsed);
+            if (!end || parsed != end) return false;
+            req->duration_ms = ms >= UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+            p = end;
         } else if (!strcmp(key, "params")) {
             p = parse_params_obj(p, req);
         } else if (!strcmp(key, "overlay")) {
@@ -572,6 +584,17 @@ static int parse_vehicle_id(const char *s)
     return (int)v;
 }
 
+uint32_t stream_chaos_value(StreamPower id, float strength, float radius)
+{
+    if (id < SP_SHOCKWAVE || id > SP_VEHICLE_SPINOUT) return 0;
+    // Reuse the deck's vortex controls, limited to the verified 30 m scan.
+    uint32_t pct = (uint32_t)(vortex_strength(strength) * 100.0f + 0.5f);
+    uint32_t metres = (uint32_t)(fminf(30.0f, vortex_radius(radius)) + 0.5f);
+    if (id == SP_VEHICLE_SPINOUT) return pct;
+    if (id == SP_NPC_RAGDOLL_WAVE) return metres << 16;
+    return id == SP_SHOCKWAVE ? (metres << 16) | pct : 0;
+}
+
 static bool dispatch_power(const StreamTriggerOps *ops, StreamPower id,
                            const StreamTriggerReq *req, bool end)
 {
@@ -581,9 +604,16 @@ static bool dispatch_power(const StreamTriggerOps *ops, StreamPower id,
     if (end && !spec->duration_ms) return true;
     uint32_t duration = spec->duration_ms && !end ?
                         (req->duration_ms ? req->duration_ms : spec->duration_ms) : 0;
-    if (duration > 120000u) duration = 120000u;
-    uint32_t value = 0;
-    if (id == SP_SLOW_MOTION) {
+    uint32_t limit = id == SP_MOON_GRAVITY || id >= SP_TRAFFIC_TURBO ? CHAOS_MAX_MS : 120000u;
+    if (duration > limit) duration = limit;
+    uint32_t value = stream_chaos_value(id, req->param_strength, req->param_radius);
+    if (id == SP_VEHICLE_CATAPULT) {
+        float h = req->param_height != 0 ? req->param_height : CATAPULT_DEFAULT;
+        value = (uint32_t)(fminf(CATAPULT_MAX, fmaxf(CATAPULT_MIN, h)) + 0.5f);
+    } else if (id == SP_TRAFFIC_TURBO) {
+        float speed = req->param_speed != 0 ? req->param_speed : TURBO_DEFAULT;
+        value = (uint32_t)(fminf(TURBO_MAX, fmaxf(TURBO_MIN, speed)) + 0.5f);
+    } else if (id == SP_SLOW_MOTION) {
         memcpy(&value, &req->param_scale, sizeof(value));
     } else if (id == SP_CAR_TRICK) {
         const char *trick = req->param_trick[0] ? req->param_trick : req->value;
@@ -675,6 +705,50 @@ static bool show_overlay(const StreamTriggerOps *ops, const StreamTriggerReq *re
     return ops->hud_toast && ops->hud_toast(ops->ctx, text, banner.duration_sec);
 }
 
+// Only named gameplay actions can reach an add-on. The receiver builds
+// the route itself, including the query delimiters for physique controls.
+static bool dispatch_addon(const StreamTriggerOps *ops, const StreamTriggerReq *req, bool end)
+{
+    static const struct { const char *action, *key; } toggles[] = {
+        {"flying_cars", "flight"}, {"flight_cruise", "cruise"},
+        {"flight_soft_landing", "soft_landing"}, {"flight_npc_float", "npc_float"}
+    };
+    char path[192];
+    for (size_t i = 0; i < sizeof(toggles) / sizeof(*toggles); ++i) {
+        if (!ascii_ieq(req->action, toggles[i].action)) continue;
+        bool on = !end && (!req->has_enabled || req->param_enabled);
+        snprintf(path, sizeof(path), "/toggle/%s/%d", toggles[i].key, on);
+        return ops->addon(ops->ctx, true, path);
+    }
+    if (ascii_ieq(req->action, "physique_reset")) return ops->addon(ops->ctx, false, "/reset?quiet=1");
+    const char *value = req->value;
+    if (strspn(value, "abcdefghijklmnopqrstuvwxyz0123456789_-.=") != strlen(value)) return false;
+    if (ascii_ieq(req->action, "flight_preset")) {
+        snprintf(path, sizeof(path), "/preset/%s", end ? "0" : value);
+        return ops->addon(ops->ctx, true, path);
+    }
+    bool tuning = ascii_ieq(req->action, "flight_tuning");
+    if (tuning || ascii_ieq(req->action, "physique_body")) {
+        const char *eq = strchr(value, '=');
+        if (!eq || eq == value || !eq[1] || strchr(eq + 1, '=')) return false;
+        int key = (int)(eq - value);
+        if (tuning)
+            snprintf(path, sizeof(path), "/tuning/%.*s/%s", key, value, end ? "1" : eq + 1);
+        else {
+            if (end) return false;
+            snprintf(path, sizeof(path), "/body?control=%.*s&value=%s&quiet=1", key, value, eq + 1);
+        }
+        return ops->addon(ops->ctx, tuning, path);
+    }
+    if (ascii_ieq(req->action, "physique_fat") || ascii_ieq(req->action, "physique_muscle")) {
+        const char *kind = ascii_ieq(req->action, "physique_fat") ? "fat" : "muscle";
+        snprintf(path, sizeof(path), "/%s?tier=%s&quiet=1", kind, end ? "stock" : value);
+    } else if (ascii_ieq(req->action, "physique_preset")) {
+        snprintf(path, sizeof(path), "/preset?mode=%s&quiet=1", end ? "stock" : value);
+    } else return false;
+    return ops->addon(ops->ctx, false, path);
+}
+
 size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, uint64_t now,
                                StreamPlaneFn plane, void *plane_ctx, const char *json_body,
                                char *out, size_t cap)
@@ -709,6 +783,9 @@ size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, ui
         is_toast = op == CREATOR_BANNER;
     } else if (id != SP_COUNT && ops->power) {
         ok = dispatch_power(ops, id, &req, is_end);
+    } else if (fx == FX_CLEAR && !s->active && (!s->world || !s->world->clear_powers)) {
+        // Panic is idempotent even in plane-only mode. Preserve /actions/clear.
+        ok = true;
     } else if (fx != FX_NONE) {
         SceneOptions options = {.duration_ms = req.duration_ms,
                                 .strength = req.param_strength, .radius = req.param_radius};
@@ -804,6 +881,8 @@ size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, ui
                   : req.duration_ms > 0u ? (float)req.duration_ms / 1000.0f : 4.0f;
         ok = txt[0] != '\0' && ops->hud_toast && ops->hud_toast(ops->ctx, txt, sec);
         is_toast = true;
+    } else if (ops->addon) {
+        ok = dispatch_addon(ops, &req, is_end);
     }
 
     if (!ok) return 0u;
@@ -818,56 +897,69 @@ size_t stream_trigger_dispatch(StreamEffects *s, const StreamTriggerOps *ops, ui
     return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
 }
 
+static const struct { const char *id, *label, *pt, *params; bool need_script; } actions[] = {
+    {"hurricane", "Hurricane", "Furacão", "[]", true},
+    {"meteor-traffic", "Meteors + traffic", "Meteoros e trânsito", "[]", true},
+    {"vortex", "Black hole", "Buraco negro", "[\"strength\",\"radius\"]", true},
+    {"plane", "Spawn Dodo", "Criar avião Dodo", "[]", false},
+    {"water", "Flood", "Inundar", "[]", false},
+    {"dog", "Turn into a dog", "Vira cachorro", "[]", true},
+    {"floating_nametags", "3D Donor Tags", "Nomes 3D de doadores", "[\"enabled\"]", true},
+    {"hud_overlay", "In-Game Overlay", "Sobreposicao no jogo", "[\"enabled\"]", true},
+    {"shoutout", "Shoutout", "Mensagem na tela", "[\"text\"]", true},
+    {"vehicle", "Spawn vehicle", "Criar veiculo", "[\"vehicleId\"]", false},
+    {"despawn_vehicle", "Despawn last vehicle", "Remover ultimo veiculo", "[]", true},
+    {"random_color", "Random car paint", "Cor aleatoria do carro", "[\"color\"]", true},
+    {"rainbow_car", "Rainbow car", "Carro arco-íris", "[]", true},
+    {"vehicle_boost", "Vehicle nitro boost", "Nitro no veiculo", "[\"speed\"]", true},
+    {"vehicle_jump", "Vehicle hop", "Pulo do veiculo", "[\"height\"]", true},
+    {"super_jump", "Super jump", "Super pulo", "[\"height\",\"instant\"]", true},
+    {"no_ragdoll", "No ragdoll", "Sem queda", "[]", true},
+    {"heal", "Heal player", "Curar jogador", "[]", false},
+    {"wanted", "Set wanted level", "Nivel de procurado", "[\"stars\"]", true},
+    {"clear_wanted", "Clear wanted", "Limpar procurado", "[]", true},
+    {"never_wanted", "Never wanted", "Nunca procurado", "[]", true},
+    {"weather", "Set weather", "Mudar clima", "[\"weather\"]", true},
+    {"time", "Set time of day", "Mudar horario", "[\"hour\",\"minute\",\"freeze\"]", true},
+    {"launch_traffic", "Launch nearby traffic", "Lancar carros proximos", "[\"speed\"]", true},
+    {"skydive", "Skydive drop", "Queda livre", "[\"height\"]", true},
+    {"tp_waypoint", "Teleport to waypoint", "Teleportar ao marcador", "[]", true},
+    {"spawn_bodyguard", "Spawn bodyguard", "Criar guarda-costas", "[]", true},
+    {"despawn_bodyguards", "Despawn bodyguards", "Remover guarda-costas", "[]", true},
+    {"toast", "In-game HUD banner", "Aviso na tela", "[\"text\"]", true},
+    {"flying_cars", "Flying Cars", "Carros voadores", "[\"enabled\"]", true},
+    {"flight_cruise", "Flight cruise", "Cruzeiro", "[\"enabled\"]", true},
+    {"flight_soft_landing", "Soft landing", "Pouso suave", "[\"enabled\"]", true},
+    {"flight_npc_float", "Float traffic", "Carros flutuantes", "[\"enabled\"]", true},
+    {"flight_preset", "Flight preset", "Perfil de voo", "[\"value\"]", true},
+    {"flight_tuning", "Flight tuning", "Ajuste de voo", "[\"value\"]", true},
+    {"physique_fat", "Fat preset", "Perfil de gordura", "[\"value\"]", false},
+    {"physique_muscle", "Muscle preset", "Perfil muscular", "[\"value\"]", false},
+    {"physique_preset", "Jason Buff Tag", "Jason musculoso", "[\"value\"]", false},
+    {"physique_body", "Body slider", "Ajuste corporal", "[\"value\"]", false},
+    {"physique_reset", "Reset physique", "Restaurar corpo", "[]", false},
+    {"clear", "Clear active effect", "Encerrar efeito", "[]", false},
+    {"clear_all", "All Clear", "Limpar tudo", "[]", false}
+};
+
 size_t stream_trigger_catalog_json(const StreamEffects *s, bool has_script_hook, char *out, size_t cap)
 {
-    static const struct { const char *id, *label, *pt, *params; bool need_script; } items[] = {
-        {"hurricane", "Hurricane", "Furacao", "[]", true},
-        {"meteor-traffic", "Meteors + traffic", "Meteoros e transito", "[]", true},
-        {"vortex", "Black hole", "Buraco negro", "[\"strength\",\"radius\"]", true},
-        {"plane", "Spawn Dodo", "Criar aviao Dodo", "[]", false},
-        {"water", "Flood", "Inundar", "[]", false},
-        {"dog", "Turn into a dog", "Vira cachorro", "[]", true},
-        {"floating_nametags", "3D Donor Tags", "Nomes 3D de doadores", "[\"enabled\"]", true},
-        {"hud_overlay", "In-Game Overlay", "Sobreposicao no jogo", "[\"enabled\"]", true},
-        {"shoutout", "Shoutout", "Mensagem na tela", "[\"text\"]", true},
-        {"vehicle", "Spawn vehicle", "Criar veiculo", "[\"vehicleId\"]", false},
-        {"despawn_vehicle", "Despawn last vehicle", "Remover ultimo veiculo", "[]", true},
-        {"random_color", "Random car paint", "Cor aleatoria do carro", "[\"color\"]", true},
-        {"rainbow_car", "Rainbow car", "Carro arco-iris", "[]", true},
-        {"vehicle_boost", "Vehicle nitro boost", "Nitro no veiculo", "[\"speed\"]", true},
-        {"vehicle_jump", "Vehicle hop", "Pulo do veiculo", "[\"height\"]", true},
-        {"super_jump", "Super jump", "Super pulo", "[\"height\",\"instant\"]", true},
-        {"no_ragdoll", "No ragdoll", "Sem queda", "[]", true},
-        {"heal", "Heal player", "Curar jogador", "[]", false},
-        {"wanted", "Set wanted level", "Nivel de procurado", "[\"stars\"]", true},
-        {"clear_wanted", "Clear wanted", "Limpar procurado", "[]", true},
-        {"never_wanted", "Never wanted", "Nunca procurado", "[]", true},
-        {"weather", "Set weather", "Mudar clima", "[\"weather\"]", true},
-        {"time", "Set time of day", "Mudar horario", "[\"hour\",\"minute\",\"freeze\"]", true},
-        {"launch_traffic", "Launch nearby traffic", "Lancar carros proximos", "[\"speed\"]", true},
-        {"skydive", "Skydive drop", "Queda livre", "[\"height\"]", true},
-        {"tp_waypoint", "Teleport to waypoint", "Teleportar ao marcador", "[]", true},
-        {"spawn_bodyguard", "Spawn bodyguard", "Criar guarda-costas", "[]", true},
-        {"despawn_bodyguards", "Despawn bodyguards", "Remover guarda-costas", "[]", true},
-        {"toast", "In-game HUD banner", "Aviso na tela", "[\"text\"]", true},
-        {"clear", "Clear active effect", "Encerrar efeito", "[]", false}
-    };
     if (!s || !out || cap < 32u) return 0u;
     size_t len = (size_t)snprintf(out, cap, "{\"actions\":[");
     bool comma = false;
-    for (size_t i = 0; s->remote && i < sizeof(items) / sizeof(*items); ++i) {
-        if (items[i].need_script && !has_script_hook) continue;
-        if (!s->allow_remote_teleports && legacy_teleport(items[i].id)) continue;
-        if (!strcmp(items[i].id, "water") && !(s->supported & FX_BIT(FX_WATER))) continue;
+    for (size_t i = 0; s->remote && i < sizeof(actions) / sizeof(*actions); ++i) {
+        if (actions[i].need_script && !has_script_hook) continue;
+        if (!s->allow_remote_teleports && legacy_teleport(actions[i].id)) continue;
+        if (!strcmp(actions[i].id, "water") && !(s->supported & FX_BIT(FX_WATER))) continue;
         int n = snprintf(out + len, cap - len,
                          "%s{\"id\":\"%s\",\"label\":\"%s\",\"labelPt\":\"%s\",\"params\":%s}",
-                         comma ? "," : "", items[i].id, items[i].label, items[i].pt, items[i].params);
+                         comma ? "," : "", actions[i].id, actions[i].label, actions[i].pt, actions[i].params);
         if (n < 0 || (size_t)n >= cap - len) return 0u;
         len += (size_t)n;
         comma = true;
     }
-    _Static_assert(sizeof(items) / sizeof(*items) + SP_COUNT + CREATOR_REMOTE_COUNT <= 128,
-                   "HTTP action catalog discovery limit");
+    _Static_assert(sizeof(actions) / sizeof(*actions) + SP_COUNT + CREATOR_REMOTE_COUNT <= 128,
+                   "GiftBridge discovery limit");
     for (unsigned i = 0; s->remote && has_script_hook && i < (unsigned)SP_COUNT + CREATOR_REMOTE_COUNT; ++i) {
         const StreamPowerSpec *p;
         if (i < SP_COUNT) {
@@ -888,4 +980,123 @@ size_t stream_trigger_catalog_json(const StreamEffects *s, bool has_script_hook,
     if (cap - len < 4u) return 0u;
     memcpy(out + len, "]}\n", 4u);
     return len + 3u;
+}
+
+// Only the scene clock is monotonic host time. Power deadlines belong to the
+// game's script clock. Use one snapshot for both the numerator and denominator.
+typedef struct {
+    char *out;
+    size_t cap, len;
+    unsigned count;
+    bool failed;
+} EffectList;
+
+static uint32_t as_ms(uint64_t ms)
+{
+    return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+static uint32_t left_ms(uint64_t end, uint64_t now)
+{
+    if (end == UINT64_MAX || end <= now) return 0;
+    uint64_t us = end - now;
+    return as_ms(us / 1000u + (us % 1000u != 0));
+}
+
+static void effect(EffectList *list, const char *id, const char *label, const char *pt,
+                   uint32_t remaining, uint32_t total)
+{
+    if (!remaining) return;
+    ++list->count;
+    if (!list->out || list->failed) return;
+    size_t room = list->cap - list->len;
+    int n = snprintf(list->out + list->len, room,
+                     "%s{\"id\":\"%s\",\"label\":\"%s\",\"labelPt\":\"%s\","
+                     "\"remaining_ms\":%" PRIu32 ",\"total_ms\":%" PRIu32 "}",
+                     list->count > 1 ? "," : "", id, label, pt, remaining,
+                     remaining > total ? remaining : total);
+    if (n < 0 || (size_t)n >= room) list->failed = true;
+    else list->len += (size_t)n;
+}
+
+static void legacy_effect(EffectList *list, const char *id, uint64_t now, uint64_t end, uint32_t total)
+{
+    uint32_t left = left_ms(end, now);
+    if (!left) return;
+    for (size_t i = 0; i < sizeof(actions) / sizeof(*actions); ++i) {
+        if (strcmp(id, actions[i].id)) continue;
+        effect(list, id, actions[i].label, actions[i].pt, left, total);
+        return;
+    }
+}
+
+static void active_effects(EffectList *list, const StreamEffects *s, const StreamIpcBlock *b, uint64_t now)
+{
+    if (s->active && (s->phase == FX_RUNNING || s->phase == FX_STARTING) &&
+        now >= s->scene.started && now < s->scene.deadline) {
+        // Preparation uses a separate timeout. Display the full effect time
+        // until the game confirms it. Extensions move the running deadline.
+        uint32_t total = s->phase == FX_STARTING ? scene_duration_ms(s)
+                         : as_ms(s->scene.deadline - s->scene.started);
+        uint32_t left = s->phase == FX_STARTING ? total : as_ms(s->scene.deadline - now);
+        if (s->scene.avatar_power) {
+            StreamPower id = s->scene.target.model == BORROWED_PED ? SP_POSSESS_NEAREST : SP_SWAP_ANIMAL;
+            const StreamPowerSpec *a = &stream_power_specs[id];
+            effect(list, a->id, a->label, a->pt, left, total);
+        } else {
+            const StreamLabel *a = &stream_labels[s->active];
+            effect(list, a->id, a->label, a->pt, left, total);
+        }
+    }
+    if (!b || b->clear_seq != b->clear_ack) return;
+    uint64_t t = b->script_us;
+    for (unsigned i = 0; i < SP_MAILBOX_COUNT; ++i) {
+        const StreamPowerSpec *p = &stream_power_specs[i];
+        // A one-shot can have an internal asset-loading timeout. Never
+        // advertise it as a timed power, or a queued request as applied.
+        if (!p->duration_ms) continue;
+        uint32_t total = b->requests[i].duration_ms;
+        if (b->requests[i].seq != b->powers[i].ack || !total) total = p->duration_ms;
+        effect(list, p->id, p->label, p->pt, left_ms(b->powers[i].deadline_us, t), total);
+    }
+    for (StreamPower id = SP_TRAFFIC_TURBO; id < SP_COUNT; ++id) {
+        const ChaosSlot *slot = &CHAOS_SLOT(b, id);
+        const StreamPowerSpec *p = &stream_power_specs[id];
+        effect(list, p->id, p->label, p->pt, left_ms(slot->deadline_us, t), slot->total_ms);
+    }
+    legacy_effect(list, "super_jump", t, b->sjump_deadline_us, b->sjump_total_ms);
+    legacy_effect(list, "never_wanted", t, b->never_wanted_deadline_us, b->never_wanted_total_ms);
+    legacy_effect(list, "no_ragdoll", t, b->no_ragdoll_deadline_us, b->no_ragdoll_total_ms);
+    legacy_effect(list, "rainbow_car", t, b->rainbow_deadline_us, b->rainbow_total_ms);
+    if (b->weather_pinned)
+        legacy_effect(list, "weather", t, b->weather_deadline_us, b->weather_total_ms);
+    // A skydive owns a 60 s landing timer. Other teleports share drop_until
+    // for their own safety windows, which are not skydive actions.
+    if (b->drop_until > b->drop_started && b->drop_until - b->drop_started == 60000000u &&
+        b->drop_airborne != 2)
+        legacy_effect(list, "skydive", t, b->drop_until, 60000u);
+}
+
+unsigned stream_active_count(const StreamEffects *s, const StreamIpcBlock *b, uint64_t now)
+{
+    EffectList list = {0};
+    active_effects(&list, s, b, now);
+    return list.count;
+}
+
+size_t stream_finish_status(const StreamEffects *s, const StreamIpcBlock *b, uint64_t now,
+                            char *out, size_t cap, int prefix)
+{
+    static const char field[] = ",\"active_effects\":[";
+    static const char end[] = "]}\n";
+    static const char stale[] = "],\"active_effects_stale\":true}\n";
+    if (!out || prefix <= 0 || (size_t)prefix >= cap || cap - prefix < sizeof(field)) return 0;
+    memcpy(out + prefix, field, sizeof(field) - 1);
+    EffectList list = {.out = out, .cap = cap, .len = (size_t)prefix + sizeof(field) - 1};
+    active_effects(&list, s, b, now);
+    bool unknown = !b || b->clear_seq != b->clear_ack;
+    size_t tail = unknown ? sizeof(stale) : sizeof(end);
+    if (list.failed || cap - list.len < tail) return 0;
+    memcpy(out + list.len, unknown ? stale : end, tail);
+    return list.len + tail - 1;
 }

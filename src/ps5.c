@@ -7,6 +7,7 @@
 #include "phone_app.h"
 #include "player_stats.h"
 #include "ps5_injector.h"
+#include "ps5_addons.h"
 #include "ps5_stream_world.h"
 #include "stream_trigger.h"
 #include "vanilla_cheats.h"
@@ -67,7 +68,7 @@ typedef struct {
     uint64_t start_us;
     uint32_t rpc_seq;
     // Post-spawn ground settle (drops newly spawned vehicles cleanly onto wheels):
-    bool settle_active;
+    bool settle_active, settle_position;
     char tag_label[48];
     bool settle_in_veh;
     bool settle_is_aircraft;
@@ -178,8 +179,8 @@ typedef struct {
     uint64_t last_fly_poll_us;
     uint64_t last_phys_poll_us;
     uint64_t last_patch_poll_us;
-    unsigned fly_misses;
-    unsigned phys_misses;
+    NativeAddons native;
+    uint64_t last_phys_scan_us;
 
     uint64_t ui_block_addr;
     uint64_t phone_obj;
@@ -276,7 +277,7 @@ static void plog(const char *fmt, ...)
 }
 
 #ifndef PHONE_MENU_VERSION
-#define PHONE_MENU_VERSION "0.4"
+#define PHONE_MENU_VERSION "0.5"
 #endif
 
 static void announce(const char *fmt, ...)
@@ -341,12 +342,15 @@ static uint64_t monotonic_us(void)
 
 static size_t http_status(void *ctx, char *out, size_t cap)
 {
-    const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
-    if (!rt)
-        return (size_t)snprintf(out, cap, "{\"attached\":false,\"pin_required\":false}\n");
-    char stream[224];
+    PhoneRuntime *rt = ctx;
+    if (!rt) {
+        int n = snprintf(out, cap, "{\"attached\":false,\"pin_required\":false,\"active_effects\":[]}\n");
+        return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+    }
+    char stream[224], addons[1024];
+    if (!addons_status_json(&rt->addons, addons, sizeof(addons))) return 0;
     if (!stream_status_json(&rt->stream, stream, sizeof(stream))) return 0;
-    return (size_t)snprintf(out, cap,
+    int prefix = snprintf(out, cap,
         "{\"mod\":\"gta6-phone-menu\",\"version\":\"" PHONE_MENU_VERSION "\",\"attached\":%s,\"in_gameplay\":%s,"
         "\"pin_required\":%s,\"ui_conflict\":%s,\"phone_open\":%s,\"app_open\":%s,\"page\":%d,\"page_title\":\"%s\","
         "\"vehicle_count\":%d,\"vehicle_categories\":%d,"
@@ -354,13 +358,8 @@ static size_t http_status(void *ctx, char *out, size_t cap)
         "\"save_guard_enabled\":%s,\"save_guard_clears\":%" PRIu32 ","
         "\"cheat_unlock_enabled\":%s,\"cheat_unlock_count\":%" PRIu32 ","
         "\"nametags_enabled\":%s,\"overlay_enabled\":%s,\"stream\":%s,"
-        "\"addons\":{\"flying_cars\":%s,\"flying_enabled\":%s,"
-        "\"physique\":%s,\"physique_fat_tier\":\"%s\",\"physique_muscle_tier\":\"%s\","
-        "\"physique_modified\":%" PRIu32 ",\"vipatch\":%s,\"vipatch_owntog\":%s,"
-        "\"vipatch_mask\":\"0x%08" PRIx32 "\",\"vipatch_active_mask\":\"0x%08" PRIx32 "\","
-        "\"ps5_patches\":%s,\"ps5_patches_mask\":\"0x%03" PRIx32 "\","
-        "\"ps5_patches_vipatch_owned\":\"0x%03" PRIx32 "\",\"fps_counter\":%s},"
-        "\"hook_calls\":%" PRIu64 "}\n",
+        "\"addons\":%s,"
+        "\"hook_calls\":%" PRIu64,
         rt->attached ? "true" : "false",
         rt->in_gameplay ? "true" : "false",
         rt->stream.pairing_pin[0] ? "true" : "false",
@@ -377,21 +376,14 @@ static size_t http_status(void *ctx, char *out, size_t cap)
         rt->cheat_unlock_enabled ? "true" : "false",
         rt->cheat_unlock_enabled ? rt->unlock_cache.entry_count : 0u,
         rt->nametags_enabled ? "true" : "false", rt->overlay_enabled ? "true" : "false", stream,
-        rt->addons.fly.detected ? "true" : "false",
-        rt->addons.fly.enabled ? "true" : "false",
-        rt->addons.phys.detected ? "true" : "false",
-        rt->addons.phys.fat_tier,
-        rt->addons.phys.muscle_tier,
-        rt->addons.phys.modified_entries,
-        rt->addons.vip.detected ? "true" : "false",
-        rt->addons.vip.has_owntog ? "true" : "false",
-        rt->addons.vip.installed_mask,
-        rt->addons.vip.active_mask,
-        rt->addons.ps5p.detected ? "true" : "false",
-        rt->addons.ps5p.installed_mask,
-        rt->addons.ps5p.vipatch_owned,
-        rt->addons.ps5p.fps_counter_visible ? "true" : "false",
+        addons,
         rt->hook_calls);
+    // A failed refresh can leave a partial copy in the working buffer.
+    // Pass NULL to label the result stale, retaining any host scene timer.
+    const StreamIpcBlock *snapshot = NULL;
+    if (rt->attached && rt->stream_world_has_script && ps5_stream_refresh(&rt->ps5_world))
+        snapshot = &rt->ps5_world.snap;
+    return stream_finish_status(&rt->stream, snapshot, monotonic_us() / 1000, out, cap, prefix);
 }
 
 static size_t http_phone(void *ctx, char *out, size_t cap)
@@ -610,6 +602,14 @@ static bool stream_op_write_mem(void *ctx, uint64_t va, const void *src, size_t 
     return rt && rt->sess && ps5_injector_write_mem(rt->sess, va, src, len);
 }
 
+static bool stream_op_read_snap_seq(void *ctx, uint32_t *seq)
+{
+    const PhoneRuntime *rt = ctx;
+    return rt && rt->sess && rt->sess->stream_block_addr &&
+           ps5_injector_read_mem(rt->sess, rt->sess->stream_block_addr + offsetof(StreamIpcBlock, snap_seq),
+                                 seq, sizeof(*seq));
+}
+
 static bool stream_op_read_ipc(void *ctx, StreamIpcBlock *out)
 {
     const PhoneRuntime *rt = (const PhoneRuntime *)ctx;
@@ -628,10 +628,17 @@ static bool stream_op_lookup_model(void *ctx, uint64_t model_hash, uint32_t *out
     return rt && rt->sess && ps5_injector_lookup_model(rt->sess, model_hash, out_idx);
 }
 
+static void stream_op_retry_pause(void *ctx)
+{
+    (void)ctx;
+    usleep(750u);
+}
+
 static bool stream_want_scan(const PhoneRuntime *rt)
 {
     if (!rt || !rt->attached || !rt->in_gameplay || rt->pause_map)
         return false;
+    if (rt->addons.fly.builtin && rt->addons.fly.npc_float && rt->addons.fly.in_vehicle) return true;
     if (rt->stream.remote || rt->stream.active == FX_METEORS || rt->stream.active == FX_VORTEX)
         return true;
     return rt->app.app_open && phone_app_current_page(&rt->app) == PHONE_PAGE_STREAM;
@@ -648,9 +655,11 @@ static void stream_bind_live_world(PhoneRuntime *rt, bool has_script_hook)
         .eboot_base = rt->sess->eboot_base,
         .read_mem = stream_op_read_mem,
         .write_mem = stream_op_write_mem,
+        .read_snap_seq = stream_op_read_snap_seq,
         .read_ipc = stream_op_read_ipc,
         .write_ipc_range = stream_op_write_ipc_range,
-        .lookup_model = stream_op_lookup_model
+        .lookup_model = stream_op_lookup_model,
+        .retry_pause = stream_op_retry_pause
     };
     ps5_stream_world_init(&rt->ps5_world, &ops, has_script_hook);
     if (stream_bind(&rt->stream, &rt->ps5_world.host)) {
@@ -751,7 +760,14 @@ static bool trigger_set_weather(void *ctx, uint32_t weather_hash, uint32_t durat
 static bool trigger_despawn_vehicle(void *ctx)
 {
     PhoneRuntime *rt = ctx;
-    return rt && rt->stream_world_bound && ps5_stream_world_despawn_vehicle(&rt->ps5_world, 0u);
+    if (!rt || !rt->stream_world_bound || rt->pending_http_vehicle_id ||
+        rt->spawn.phase != SPAWN_IDLE || rt->spawn.finish_op || rt->finish_pending ||
+        !ps5_stream_world_despawn_vehicle(&rt->ps5_world, 0u)) return false;
+    // A queued settle would move the same car after the delete.
+    rt->spawn.settle_active = false;
+    rt->spawn.settle_handle = 0;
+    rt->spawn.tag_label[0] = 0;
+    return true;
 }
 
 static bool trigger_hud_toast(void *ctx, const char *text, float duration_sec)
@@ -924,12 +940,22 @@ static bool trigger_power(void *ctx, StreamPower id, uint32_t ms, uint32_t value
 // Reconcile the switches after a timed effect ends without an explicit stop.
 static void poll_legacy_switches(PhoneRuntime *rt, PhonePageId page, uint64_t now)
 {
-    if (!rt->app.app_open || (page != PHONE_PAGE_POWERS_SELF && page != PHONE_PAGE_POWERS_VEH) ||
+    if (!rt->app.app_open || (page != PHONE_PAGE_POWERS_SELF && page != PHONE_PAGE_POWERS_VEH &&
+                              page != PHONE_PAGE_STREAM) ||
         now - rt->last_legacy_poll_us < 250000) return;
     rt->last_legacy_poll_us = now;
     const StreamIpcBlock *b = &rt->ps5_world.snap;
-    if (!ps5_stream_refresh(&rt->ps5_world) || b->cmd_seq != b->cmd_ack) return;
     PhonePowerState *p = &rt->powers;
+    if (page == PHONE_PAGE_STREAM) {
+        if (rt->stream_world_has_script && !ps5_stream_refresh(&rt->ps5_world)) return;
+        unsigned count = stream_active_count(&rt->stream, rt->stream_world_has_script ? b : NULL, now / 1000);
+        if (count != p->active_count) {
+            p->active_count = count;
+            phone_app_mark_dirty(&rt->app);
+        }
+        return;
+    }
+    if (!ps5_stream_refresh(&rt->ps5_world) || b->cmd_seq != b->cmd_ack) return;
     bool wanted = b->never_wanted_deadline_us > b->script_us;
     bool ragdoll = b->no_ragdoll_deadline_us > b->script_us;
     bool rainbow = b->rainbow_deadline_us > b->script_us;
@@ -991,6 +1017,82 @@ static void poll_sandbox(PhoneRuntime *rt, uint64_t now)
     }
 }
 
+static void poll_flying_cars_addon(PhoneRuntime *rt)
+{
+    FlyingCarsAddon before = rt->addons.fly;
+    native_flight_poll(&rt->native, ps5_flight_owned_elsewhere(rt->sess));
+    if (before.builtin && rt->native.external_flight) ps5_flight_release(rt->sess);
+    if (memcmp(&before, &rt->addons.fly, sizeof(before))) rt->ui_force_push = true;
+}
+
+static void poll_physique_addon(PhoneRuntime *rt)
+{
+    PhysiqueAddon before = rt->addons.phys;
+    NativeAddons *n = &rt->native;
+    native_physique_poll(n);
+    if (!n->external_phys && n->phys && !n->phys->attached) {
+        ps5_physique_attach(rt->sess, n->phys);
+        rt->last_phys_scan_us = 0;
+        native_physique_sync(n);
+    }
+    if (memcmp(&before, &rt->addons.phys, sizeof(before))) rt->ui_force_push = true;
+}
+
+static void scan_physique(PhoneRuntime *rt, uint64_t now)
+{
+    PhysApp *app = rt->native.phys;
+    if (!app || !app->attached || rt->native.external_phys || !rt->in_gameplay ||
+        rt->pause_map || app->heap.slot_count || rt->addons.phys.modified_entries ||
+        rt->addons.fly.enabled || rt->stream.active ||
+        (rt->last_phys_scan_us && now - rt->last_phys_scan_us < 30000000u)) return;
+    if (rt->stream_world_has_script &&
+        (!ps5_stream_refresh(&rt->ps5_world) || !native_physique_ready(&rt->ps5_world.snap))) return;
+    rt->last_phys_scan_us = now;
+    const PhysAutoScan *a = phys_app_autoscan(app);
+    plog("Physique: %u verified clusters, %u slots in %u ms %s",
+         a->verified_clusters, a->float_slots, a->elapsed_ms, a->error);
+    native_physique_sync(&rt->native);
+    rt->ui_force_push = true;
+}
+
+static int http_addon(void *ctx, const char *method, const char *path, char *out, size_t cap)
+{
+    PhoneRuntime *rt = ctx;
+    bool write = strcmp(method, "GET") != 0;
+    if (write && (!rt->attached || !rt->in_gameplay || rt->pause_map || rt->ui_conflict) &&
+        strcmp(path, "/flight/toggle/flight/0") && strcmp(path, "/physique/reset")) return 409;
+    int code = native_addon_request(&rt->native, method, path, out, cap);
+    if (write) {
+        if (rt->addons.fly.builtin && !rt->addons.fly.enabled) ps5_flight_release(rt->sess);
+        rt->ui_force_push = true;
+        phone_app_mark_dirty(&rt->app);
+    }
+    return code;
+}
+
+static bool addon_command(void *ctx, bool flight, const char *path)
+{
+    PhoneRuntime *rt = ctx;
+    char target[192], body[4096];
+    int len = snprintf(target, sizeof(target), "%s%s", flight ? "/flight" : "/physique", path);
+    return len > 0 && (size_t)len < sizeof(target) &&
+           http_addon(rt, flight ? "PUT" : "POST", target, body, sizeof(body)) == 200;
+}
+
+static bool send_flying_cars_put(PhoneRuntime *rt, const char *path)
+{
+    bool ok = addon_command(rt, true, path);
+    if (!ok) announce("Flying Cars: Couldn't confirm the change");
+    return ok;
+}
+
+static bool send_physique_post(PhoneRuntime *rt, const char *path)
+{
+    bool ok = addon_command(rt, false, path);
+    if (!ok) announce("Physique: Couldn't confirm the change");
+    return ok;
+}
+
 static size_t http_trigger_catalog(void *ctx, char *out, size_t cap)
 {
     PhoneRuntime *rt = ctx;
@@ -1029,6 +1131,7 @@ static size_t http_trigger(void *ctx, const char *json_body, char *out, size_t c
         .skydive = trigger_skydive,
         .tp_waypoint = trigger_tp_waypoint,
         .heal_player = trigger_heal_player,
+        .addon = addon_command,
         .creator = trigger_creator,
         .power = trigger_power
     };
@@ -1094,14 +1197,24 @@ static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
         DBG("\"}\n");
         return n;
     }
-    static StreamIpcBlock b;
-    for (unsigned attempt = 0; ; ++attempt) {
-        uint32_t seq;
-        if (attempt == 3 || !ps5_injector_read_stream_ipc(rt->sess, &b)) return 0;
-        if (!(b.banner.seq & 1u) && !(b.snap_seq & 1u) &&
-            ps5_injector_read_mem(rt->sess, rt->sess->stream_block_addr + offsetof(StreamIpcBlock, banner.seq),
-                                  &seq, sizeof(seq)) && seq == b.banner.seq) break;
+    if (!strcmp(query, "physique")) {
+        // Report only a comparison count, with no addresses or raw game bytes.
+        PhysApp *app = rt->native.phys;
+        if (!app || !app->attached) return 0;
+        unsigned compared = 0, matched = 0;
+        for (uint32_t i = 0; i < app->journal.count && compared < 32u; ++i) {
+            const PhysJournalEntry *e = &app->journal.e[i];
+            uint32_t current;
+            if (!e->active) continue;
+            ++compared;
+            if (app->mem.read(app->mem.ctx, e->addr, &current, sizeof(current)) && current == e->written)
+                ++matched;
+        }
+        DBG("{\"compared\":%u,\"matched\":%u}\n", compared, matched);
+        return n;
     }
+    static StreamIpcBlock b;
+    if (!ps5_stream_read_snapshot(&rt->ps5_world, &b) || (b.banner.seq & 1u)) return 0;
     uint32_t wcount = 0, wcur_hash = 0, wnext_hash = 0;
     int32_t wcur = -1, wnext = -1;
     uint64_t wtable = 0, base = rt->sess->eboot_base;
@@ -1114,6 +1227,14 @@ static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
     bool w6 = w2 && wtable >= 0x100000 && wnext >= 0 && wnext < 256 &&
               ps5_injector_read_mem(rt->sess, wtable + (uint64_t)wnext * GTA6_WEATHER_ENTRY_STRIDE, &wnext_hash, 4);
     DBG("{\"debug_pin\":\"%s\",", rt->stream.pairing_pin);
+    PhoneShared phone;
+    if (ps5_injector_read_shared(rt->sess, &phone)) {
+        DBG("\"cleanup\":{\"shake_stops\":%u,\"rumble_calls\":%u,\"rumble_result\":%d,\"remaining\":%u},"
+            "\"wave_far_hits\":%u,\"flight\":{\"mask\":%u,\"seq\":%u,\"ack\":%u,\"moves\":%u},",
+            b.shake_stop_calls, phone.rumble_stop_calls, phone.last_rumble_result, phone.rumble_stop_ticks,
+            b.wave_far_hits, phone.flight.pad_block_mask, phone.flight.cmd_seq, phone.flight.applied_seq,
+            phone.flight.applied_moves);
+    }
     DBG("\"ipc\":{\"magic\":\"0x%08x\",\"version\":%u,\"ready\":%u,\"ticks\":%u,\"script_us\":%llu},",
         b.magic, b.version, b.ready, b.script_ticks, (unsigned long long)b.script_us);
     static CaveUiBlock ui;
@@ -1156,6 +1277,9 @@ static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
     DBG("],");
     DBG("\"cmd\":{\"seq\":%u,\"ack\":%u,\"op\":%u,\"ok\":%u,\"arg0\":\"0x%llx\",\"arg1\":\"0x%llx\"},",
         b.cmd_seq, b.cmd_ack, b.cmd_op, b.cmd_ok, (unsigned long long)b.cmd_arg0, (unsigned long long)b.cmd_arg1);
+    const DespawnCheck *check = &DESPAWN_CHECK(&b);
+    DBG("\"despawn_check\":{\"phase\":%u,\"handle\":\"0x%x\",\"ptr\":\"0x%llx\"},",
+        check->phase, check->handle, (unsigned long long)check->ptr);
     DBG("\"player\":{\"in_gameplay\":%u,\"ped\":\"0x%llx\",\"model\":\"0x%llx\",\"on_foot\":%u,\"dry\":%u,"
         "\"pos\":[%.2f,%.2f,%.2f],\"fwd\":[%.2f,%.2f,%.2f],\"last_veh\":\"0x%llx\"},",
         b.in_gameplay, (unsigned long long)b.player_ped_ptr, (unsigned long long)b.player_model,
@@ -1175,21 +1299,31 @@ static size_t http_debug(void *ctx, const char *query, char *out, size_t cap)
     DBG("\"guards\":%u,\"motion\":{\"seq\":%u,\"ttl\":%u,\"count\":%u},\"light\":{\"seq\":%u,\"ttl\":%u,\"count\":%u},",
         b.guard_count, b.motion_seq, b.motion_ttl, b.motion_count, b.light_seq, b.light_ttl, b.light_count);
     DBG("\"vehs\":{\"want_scan\":%u,\"count\":%u,\"list\":[", b.want_scan, b.veh_count);
-    for (uint32_t i = 0; i < b.veh_count && i < 8 && i < STREAM_IPC_MAX_VEHS; ++i) {
+    for (uint32_t i = 0; i < b.veh_count && i < STREAM_IPC_MAX_VEHS; ++i) {
         const StreamVehSnap *v = &b.vehs[i];
-        DBG("%s{\"pos\":[%.1f,%.1f,%.1f],\"speed\":%.1f,\"grounded\":%u,\"player\":%u,\"last\":%u,\"prot\":%u,\"pass\":%u}",
-            i ? "," : "", (double)v->pos[0], (double)v->pos[1], (double)v->pos[2], (double)v->speed,
+        DBG("%s{\"handle\":\"0x%x\",\"pos\":[%.1f,%.1f,%.1f],\"speed\":%.1f,\"grounded\":%u,\"player\":%u,\"last\":%u,\"prot\":%u,\"pass\":%u}",
+            i ? "," : "", (uint32_t)(v->id >> 32), (double)v->pos[0], (double)v->pos[1], (double)v->pos[2], (double)v->speed,
             v->grounded, v->occupied_by_player, v->last_vehicle, v->protected_vehicle, v->passengers);
     }
     DBG("]},\"powers\":[");
     bool comma = false;
-    for (int i = 0; i < SP_COUNT; ++i) {
+    for (int i = 0; i < SP_MAILBOX_COUNT; ++i) {
         const PowerRequest *q = &b.requests[i];
         const PowerState *p = &b.powers[i];
         if (!q->seq && !p->ack) continue;
+        bool instant = (i >= SP_SUICIDE && i <= SP_FLIP_VEHICLE) ||
+                       i == SP_BURST_TYRES || i == SP_EXPLODE_VEHICLE || i == SP_SYNC_CLOCK;
         DBG("%s{\"id\":\"%s\",\"seq\":%u,\"ack\":%u,\"value\":%u,\"applied\":%u,\"saved\":%u,\"active\":%s}",
-            comma ? "," : "", stream_power_specs[i].id, q->seq, p->ack, p->value, p->applied, p->saved,
-            p->deadline_us ? "true" : "false");
+            comma ? "," : "", stream_power_specs[i].id, q->seq, p->ack, p->value,
+            instant ? 0u : p->applied, instant ? 0u : p->saved, p->deadline_us ? "true" : "false");
+        comma = true;
+    }
+    for (StreamPower id = SP_VEHICLE_CATAPULT; id < SP_COUNT; ++id) {
+        const ChaosSlot *q = &CHAOS_SLOT(&b, id);
+        if (!q->seq && !q->ack) continue;
+        DBG("%s{\"id\":\"%s\",\"seq\":%u,\"ack\":%u,\"value\":%u,\"active\":%s}",
+            comma ? "," : "", stream_power_specs[id].id, q->seq, q->ack, (unsigned)q->value,
+            q->deadline_us ? "true" : "false");
         comma = true;
     }
     DBG("],\"props\":{\"op\":%u,\"value\":%u,\"seq\":%u,\"ack\":%u,\"ok\":%u,\"count\":%u,\"phase\":%u,"
@@ -1225,54 +1359,6 @@ static void stream_disable(PhoneRuntime *rt)
     }
 }
 
-static bool poll_flying_cars_addon(PhoneRuntime *rt)
-{
-    char body[1024];
-    bool was = rt->addons.fly.detected;
-    if (phone_http_loopback_req(FLYING_CARS_HTTP_PORT, "GET", "/status", 35, body, sizeof(body))) {
-        FlyingCarsAddon next;
-        if (addons_parse_flying_cars_json(body, &next)) {
-            addons_poll_expired(&rt->fly_misses, true);
-            if (memcmp(&next, &rt->addons.fly, sizeof(next)) != 0 && rt->app.app_open)
-                rt->ui_force_push = true;
-            if (next.enabled != rt->addons.fly.enabled)
-                rt->ui_force_push = true;
-            rt->addons.fly = next;
-            if (!was) {
-                plog("Optional Add-On DETECTED: Flying Cars (127.0.0.1:%d, enabled=%s)",
-                     FLYING_CARS_HTTP_PORT, next.enabled ? "true" : "false");
-                rt->ui_force_push = true;
-            }
-            return true;
-        }
-    }
-    if (was && addons_poll_expired(&rt->fly_misses, false)) {
-        plog("Optional Add-On OFFLINE: Flying Cars (127.0.0.1:%d)", FLYING_CARS_HTTP_PORT);
-        memset(&rt->addons.fly, 0, sizeof(rt->addons.fly));
-        rt->addons.fly.lift = 1.0f;
-        rt->addons.fly.thrust = 1.0f;
-        rt->addons.fly.drag = 1.0f;
-        rt->ui_force_push = true;
-    }
-    return false;
-}
-
-static bool send_flying_cars_put(PhoneRuntime *rt, const char *path)
-{
-    char body[1024];
-    FlyingCarsAddon next;
-    rt->ui_force_push = true;
-    if (!phone_http_loopback_req(FLYING_CARS_HTTP_PORT, "PUT", path, 50, body, sizeof(body)) ||
-        !addons_parse_flying_cars_json(body, &next)) {
-        rt->last_fly_poll_us = 0;
-        announce("Flying Cars: Couldn't confirm the change");
-        return false;
-    }
-    rt->addons.fly = next;
-    addons_poll_expired(&rt->fly_misses, true);
-    return true;
-}
-
 static bool tune_flight(PhoneRuntime *rt, const PhoneAppOutput *out)
 {
     const char *keys[] = { "lift", "thrust", "drag" };
@@ -1285,47 +1371,6 @@ static bool tune_flight(PhoneRuntime *rt, const PhoneAppOutput *out)
         if (!send_flying_cars_put(rt, path)) return false;
     }
     return true;
-}
-
-static bool poll_physique_addon(PhoneRuntime *rt)
-{
-    char body[4096];
-    bool was = rt->addons.phys.detected;
-    if (phone_http_loopback_req(PHYSIQUE_HTTP_PORT, "GET", "/status", 45, body, sizeof(body))) {
-        PhysiqueAddon next;
-        if (addons_parse_physique_json(body, &next)) {
-            addons_poll_expired(&rt->phys_misses, true);
-            bool changed = memcmp(&next, &rt->addons.phys, sizeof(next)) != 0;
-            rt->addons.phys = next;
-            if (!was) {
-                plog("Optional Add-On DETECTED: Physique (127.0.0.1:%d, slots=%u, fat=%s, muscle=%s)",
-                     PHYSIQUE_HTTP_PORT, next.float_slots, next.fat_tier, next.muscle_tier);
-            }
-            if (changed)
-                rt->ui_force_push = true;
-            return true;
-        }
-    }
-    if (was && addons_poll_expired(&rt->phys_misses, false)) {
-        plog("Optional Add-On OFFLINE: Physique (127.0.0.1:%d)", PHYSIQUE_HTTP_PORT);
-        memset(&rt->addons.phys, 0, sizeof(rt->addons.phys));
-        snprintf(rt->addons.phys.preset_mode, sizeof(rt->addons.phys.preset_mode), "stock");
-        snprintf(rt->addons.phys.muscle_tier, sizeof(rt->addons.phys.muscle_tier), "stock");
-        snprintf(rt->addons.phys.fat_tier, sizeof(rt->addons.phys.fat_tier), "stock");
-        rt->ui_force_push = true;
-    }
-    return false;
-}
-
-static bool send_physique_post(PhoneRuntime *rt, const char *path)
-{
-    char body[1024];
-    bool ok = phone_http_loopback_req(PHYSIQUE_HTTP_PORT, "POST", path, 250, body, sizeof(body)) &&
-              addons_physique_write_ok(body);
-    if (!ok) announce("Physique: Couldn't confirm the change");
-    poll_physique_addon(rt);
-    rt->ui_force_push = true;
-    return ok;
 }
 
 static void step_direct_color_filter(PhoneRuntime *rt, const Ps5GameSession *sess)
@@ -1450,6 +1495,12 @@ int main(void)
     plog("GTA VI Standalone Phone Mod Menu starting (fw=0x%08x)", kernel_get_fw_version());
     plog("Built-in catalog: %d vehicles in %d categories", vehicle_count(), vehicle_cat_count());
 
+    PhysApp *phys = calloc(1, sizeof(*phys));
+    if (phys && !phys_app_init(phys)) {
+        free(phys);
+        phys = NULL;
+    }
+    if (!phys) plog("Physique unavailable: out of memory");
     PhoneRuntime rt;
     memset(&rt, 0, sizeof(rt));
     rt.overlay_enabled = rt.nametags_enabled = true;
@@ -1457,6 +1508,7 @@ int main(void)
     load_creator_files(&rt);
     vanilla_seq_init(&rt.seq);
     addons_init(&rt.addons);
+    native_addons_init(&rt.native, &rt.addons, phys, phone_http_loopback_result);
     rt.direct_cf_strength = 10;
     for (int i = 0; i < DIRECT_CF_COUNT; ++i)
         rt.direct_cf_idx[i] = -1;
@@ -1471,6 +1523,7 @@ int main(void)
     http.ui_dump_cb = http_ui_dump;
     http.stats_cb = http_stats;
     http.max_stats_cb = http_max_stats;
+    http.addon_cb = http_addon;
     http.cmd_cb = http_cmd;
     http.stream_cb = http_stream;
     http.trigger_cb = http_trigger;
@@ -1555,7 +1608,8 @@ int main(void)
         // Bind RW-only Flood immediately; upgrades to full 5-effect suite once StreamIpcBlock is ready.
         stream_bind_live_world(&rt, false);
 
-        // Initial optional add-on discovery (non-blocking, zero requirement).
+        // Prefer standalone owners before enabling any built-in gameplay writes.
+        rt.native.flight_ready = ps5_flight_attach(&sess, &rt.native);
         poll_flying_cars_addon(&rt);
         poll_physique_addon(&rt);
         ps5_injector_probe_vipatch(&sess, &rt.addons.vip);
@@ -1601,6 +1655,7 @@ int main(void)
             }
             if (sess.ui_owner == PHONE_UI_UNKNOWN || !ps5_injector_read_shared(&sess, &shared)) {
                 rt.in_gameplay = false;
+                ps5_flight_release(&sess);
                 stream_disable(&rt);
                 max_stats_poll(&rt);
                 http.log_ring_len = g_log_len;
@@ -1609,7 +1664,7 @@ int main(void)
                 continue;
             }
             rt.hook_calls = shared.hook_calls;
-            rt.in_gameplay = (shared.in_gameplay != 0u);
+            rt.in_gameplay = shared.in_gameplay && shared.ped_ptr;
 
             if (!sess.ui_block_addr && shared.ui_block_addr >= UINT64_C(0x100000)) {
                 if (ps5_injector_init_ui_block(&sess, shared.ui_block_addr)) {
@@ -1693,8 +1748,8 @@ int main(void)
             PhonePageId cur_p = phone_app_current_page(&rt.app);
             if (rt.stream_world_bound)
                 ps5_stream_world_sync(&rt.ps5_world, stream_want_scan(&rt), rt.in_gameplay && !rt.pause_map);
+            poll_legacy_switches(&rt, cur_p, mono_us);
             if (rt.stream_world_has_script) {
-                poll_legacy_switches(&rt, cur_p, mono_us);
                 poll_sandbox(&rt, mono_us);
                 const char *result = creator_poll(&rt.creators, &rt.ps5_world);
                 if (result) {
@@ -1745,6 +1800,7 @@ int main(void)
                 rt.last_phys_poll_us = mono_us;
                 poll_physique_addon(&rt);
             }
+            scan_physique(&rt, mono_us);
             if (mono_us >= rt.last_patch_poll_us + UINT64_C(2000000)) {
                 rt.last_patch_poll_us = mono_us;
                 ViPatchAddon old_vip = rt.addons.vip;
@@ -1758,6 +1814,19 @@ int main(void)
 
             if (shared.frame_seq != last_frame_seq) {
                 last_frame_seq = shared.frame_seq;
+                const StreamIpcBlock *traffic = rt.addons.fly.builtin && rt.addons.fly.npc_float &&
+                    rt.stream_world_has_script && ps5_stream_refresh(&rt.ps5_world) ? &rt.ps5_world.snap : NULL;
+                FlyingCarsAddon old_flight = rt.addons.fly;
+                ps5_flight_frame(&sess, &rt.native, &shared, traffic,
+                                 rt.in_gameplay && !rt.pause_map && rt.stream_world_has_script,
+                                 rt.app.app_open);
+                if (old_flight.enabled != rt.addons.fly.enabled)
+                    announce("Flying Cars %s", rt.addons.fly.enabled ? "ON" : "OFF");
+                if (old_flight.cruise_active != rt.addons.fly.cruise_active)
+                    announce("Cruise Control %s", rt.addons.fly.cruise_active ? "ON" : "OFF");
+                if (rt.app.app_open && cur_p >= PHONE_PAGE_FLYING_HUB && cur_p <= PHONE_PAGE_FLY_PRESETS &&
+                    memcmp(&old_flight, &rt.addons.fly, sizeof(old_flight)))
+                    phone_app_mark_dirty(&rt.app);
 
                 bool have_ui_tel = sess.ui_block_addr && ps5_injector_read_ui_telemetry(&sess, &ui_tel);
                 if (have_ui_tel) {
@@ -1841,6 +1910,11 @@ int main(void)
                     case POWER_CMD_STREAM: {
                         if ((unsigned)pout.power_id >= SP_COUNT) break;
                         const StreamPowerSpec *spec = &stream_power_specs[pout.power_id];
+                        if ((pout.power_id == SP_VEHICLE_SPINOUT || pout.power_id == SP_VEHICLE_CATAPULT) &&
+                            !shared.veh_valid) {
+                            announce("%s: Get in a vehicle", spec->label);
+                            break;
+                        }
                         uint32_t value = (uint32_t)pout.power_val;
                         if (pout.power_id == SP_SLOW_MOTION) {
                             float scale = (float)pout.power_val / 100.0f;
@@ -1924,7 +1998,7 @@ int main(void)
                     if (rt.stream_world_bound)
                         ps5_stream_world_flush_frame(&rt.ps5_world);
                     if (ok && pout.stream_id == FX_CLEAR) reset_power_ui(&rt);
-                    announce("%s: %s", stream_labels[pout.stream_id].label,
+                    announce("%s: %s", pout.stream_id == FX_CLEAR ? "All Clear" : stream_labels[pout.stream_id].label,
                              ok ? "Accepted" : "Busy or unavailable");
                     rt.ui_force_push = true;
                     phone_app_mark_dirty(&rt.app);
@@ -1958,7 +2032,7 @@ int main(void)
                 if (pout.actions & PHONE_ACT_MAX_STATS)
                     max_stats_start(&rt);
 
-                // --- Handle Optional Flying Cars Add-On Commands (loopback HTTP :9136) ---
+                // --- Handle Flying Cars commands ---
                 if (pout.actions & PHONE_ACT_FLY_TOGGLE)
                     send_flying_cars_put(&rt, pout.want_fly_enabled ? "/toggle/flight/1" : "/toggle/flight/0");
                 if (pout.actions & PHONE_ACT_FLY_CRUISE)
@@ -1971,7 +2045,7 @@ int main(void)
                     tune_flight(&rt, &pout) && (pout.actions & PHONE_ACT_FLY_RESET))
                     announce("Flying Cars: Tuning reset to 1.00x");
 
-                // --- Handle Optional Physique Add-On Commands (loopback HTTP :9138) ---
+                // --- Handle Physique commands ---
                 if (pout.actions & PHONE_ACT_PHYSIQUE_CMD) {
                     char path[128];
                     if (pout.phys_cmd == PHYS_CMD_FAT_TIER) {
@@ -2225,6 +2299,7 @@ int main(void)
                     rt.rpc_q.head = rt.rpc_q.tail = 0;
                     rt.repair_vehicle = 0u;
                     rt.spawn.settle_active = false;
+                    if (rt.ps5_world.spawn_ptr) ps5_stream_track_spawn(&rt.ps5_world, 0, 0);
                     vanilla_seq_cancel(&rt.seq);
                 }
                 if (!shared.veh_valid) {
@@ -2426,13 +2501,15 @@ int main(void)
                         } else if (!has_rpc && sp->phase == SPAWN_WAIT_B && shared.applied_seq == sp->rpc_seq) {
                             if ((shared.rpc.ret & 0xFFu) != 0u) {
                                 float ppos[3] = {0.0f, 0.0f, 0.0f};
-                                bool can_settle = ps5_injector_read_entity_pos(&sess, shared.ped_ptr, ppos) &&
-                                                  ps5_injector_write_last_cheat_veh(&sess, 0x1FFFFu);
+                                // Track the new handle even if no ground reference is available.
+                                sp->settle_position = ps5_injector_read_entity_pos(&sess, shared.ped_ptr, ppos);
+                                bool can_settle = ps5_injector_write_last_cheat_veh(&sess, 0x1FFFFu);
                                 rpc_out.rva = GTA6_RVA_SPAWN_VEHICLE;
                                 rpc_out.args[0] = sp->hash;
                                 has_rpc = true;
                                 sp->phase = SPAWN_WAIT_EXEC;
                                 sp->rpc_seq = cmd_seq + 1u;
+                                ps5_stream_track_spawn(&rt.ps5_world, 0, 0);
                                 sp->settle_active = can_settle;
                                 sp->settle_in_veh = (shared.veh_valid != 0u);
                                 sp->settle_is_aircraft = sp->is_aircraft;
@@ -2480,22 +2557,9 @@ int main(void)
                     }
                 }
 
-                // The spawn RPC first resets LAST_CHEAT_VEH to its invalid sentinel.
-                // Publish only a newly resolved handle. The script verifies model and GUID.
-                if (rt.spawn.tag_label[0] && rt.spawn.settle_active && shared.in_gameplay &&
-                    rt.spawn.phase == SPAWN_IDLE && shared.now_us - rt.spawn.settle_start_us <= 3000000u) {
-                    uint32_t handle;
-                    uint64_t ptr;
-                    float xf[12], pos[3];
-                    if (ps5_injector_read_last_cheat_veh(&sess, &handle) && handle &&
-                        (handle & 0x1ffffu) != 0x1ffffu &&
-                        ps5_injector_resolve_veh_handle(&sess, handle, &ptr, xf, pos) &&
-                        ps5_stream_world_tag_vehicle(&rt.ps5_world, ptr, handle, rt.spawn.hash, rt.spawn.tag_label))
-                        rt.spawn.tag_label[0] = 0;
-                }
-
-                // Post-spawn ground settle (drops newly spawned vehicles cleanly onto wheels!).
-                if (rpc_ready && !cmd.flags && rt.spawn.settle_active && shared.in_gameplay && rt.spawn.phase == SPAWN_IDLE) {
+                // The spawn RPC resets LAST_CHEAT_VEH first. Use one resolved
+                // identity for tracking, the optional name and ground settle.
+                if (rt.spawn.settle_active && shared.in_gameplay && rt.spawn.phase == SPAWN_IDLE) {
                     DirectSpawnState *sp = &rt.spawn;
                     if (shared.now_us >= sp->settle_start_us &&
                         (shared.now_us - sp->settle_start_us) > UINT64_C(3000000)) {
@@ -2509,10 +2573,17 @@ int main(void)
                         if (ps5_injector_read_last_cheat_veh(&sess, &lh) &&
                             lh != 0u && (lh & 0x1FFFFu) != 0x1FFFFu &&
                             ps5_injector_resolve_veh_handle(&sess, lh, &lptr, lxf, lpos)) {
-                            if (sp->settle_handle != lh) {
+                            if (!sp->settle_handle) {
+                                ps5_stream_track_spawn(&rt.ps5_world, lptr, lh);
                                 sp->settle_handle = lh;
                                 sp->settle_seen_us = shared.now_us;
-                            } else if (shared.now_us >= sp->settle_seen_us + UINT64_C(100000)) {
+                            }
+                            bool same = lh == sp->settle_handle && lptr == rt.ps5_world.spawn_ptr;
+                            if (same && sp->tag_label[0] &&
+                                ps5_stream_world_tag_vehicle(&rt.ps5_world, lptr, lh, sp->hash, sp->tag_label))
+                                sp->tag_label[0] = 0;
+                            if (same && rpc_ready && !cmd.flags &&
+                                shared.now_us >= sp->settle_seen_us + UINT64_C(100000)) {
                                 float target_z = lpos[2];
                                 if (lpos[2] > sp->settle_ped_z + 0.8f) {
                                     float drop = (sp->settle_in_veh || sp->settle_is_aircraft) ? 1.95f : 2.20f;
@@ -2527,13 +2598,14 @@ int main(void)
                                 cmd.vel[0] = 0.0f;
                                 cmd.vel[1] = 0.0f;
                                 cmd.vel[2] = sp->settle_is_aircraft ? -0.5f : -1.0f;
-                                cmd.flags |= CAVE_APPLY_XFORM | CAVE_APPLY_VEL;
-                                plog("Spawn settle %s: h=0x%x z=%.2f -> %.2f (dz=%.2f)",
-                                     sp->settle_name ? sp->settle_name : "veh",
-                                     lh, lpos[2], target_z, cmd.z_nudge);
+                                if (sp->settle_position && (!shared.veh_valid || shared.veh_ptr != lptr) &&
+                                    sp->finish_op != GARAGE_LAUNCH) {
+                                    cmd.flags |= CAVE_APPLY_XFORM | CAVE_APPLY_VEL;
+                                    plog("Spawn settle %s: h=0x%x z=%.2f -> %.2f (dz=%.2f)",
+                                         sp->settle_name ? sp->settle_name : "veh",
+                                         lh, lpos[2], target_z, cmd.z_nudge);
+                                }
                                 if (sp->finish_op) {
-                                    // Settling must not zero the velocity just issued by a launch.
-                                    if (sp->finish_op == GARAGE_LAUNCH) cmd.flags = 0;
                                     if (ps5_stream_garage(&rt.ps5_world, sp->finish_op, lptr, lh,
                                                           sp->finish_car, sp->launch_seq)) {
                                         rt.garage_seq = rt.ps5_world.snap.garage.seq;
@@ -2584,6 +2656,14 @@ int main(void)
             sleep_ms(4u);
         }
 
+        bool alive = ps5_injector_process_alive(&sess);
+        if (alive) ps5_flight_release(&sess);
+        if (phys && phys->attached) {
+            PhysApplyStats restored;
+            phys_app_detach(phys, alive, &restored);
+            plog("Physique detached: restored=%u stale=%u failed=%u",
+                 restored.written, restored.stale, restored.failed);
+        }
         if (ps5_injector_process_alive(&sess) && (rt.stream.remote || rt.stream.active || rt.stream_world_has_script)) {
             rt.local_powers = rt.stream_world_has_script;
             stream_disable(&rt);
@@ -2636,12 +2716,15 @@ int main(void)
             load_creator_files(&rt);
             vanilla_seq_init(&rt.seq);
             addons_init(&rt.addons);
+            native_addons_init(&rt.native, &rt.addons, phys, phone_http_loopback_result);
             rt.direct_cf_strength = 10;
             rt.last_child0_children = -1;
             phone_home_reset(&rt.home);
         }
     }
 
+    phys_app_free(phys);
+    free(phys);
     phone_http_close(&http);
     if (g_log_fp)
         fclose(g_log_fp);

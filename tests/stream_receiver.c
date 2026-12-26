@@ -12,8 +12,9 @@
 
 // Local integration fixture. No game, platform loader, app profile or LAN listener.
 typedef struct {
+    TestWorld world; // First member, also used as the world's callback context.
     StreamEffects menu;
-    TestWorld world;
+    StreamIpcBlock ipc;
     uint64_t now;
 } Receiver;
 
@@ -45,10 +46,39 @@ static bool accept_creator(void *ctx, CreatorAction op, unsigned value, const ch
     return ctx && (unsigned)op < CREATOR_REMOTE_COUNT;
 }
 
+// Model the script clock and acknowledgements for the loopback contract.
+static bool accept_power(void *ctx, StreamPower id, uint32_t ms, uint32_t value)
+{
+    Receiver *r = ctx;
+    if (id >= SP_VEHICLE_CATAPULT && id < SP_COUNT) {
+        ChaosSlot *q = &CHAOS_SLOT(&r->ipc, id);
+        q->ack = ++q->seq;
+        q->duration_ms = q->total_ms = ms;
+        q->value = q->active_value = value;
+        q->deadline_us = ms ? r->ipc.script_us + (uint64_t)ms * 1000 : 0;
+        return true;
+    }
+    if ((unsigned)id >= SP_MAILBOX_COUNT) return false;
+    PowerRequest *q = &r->ipc.requests[id];
+    q->duration_ms = ms;
+    q->value = value;
+    r->ipc.powers[id].ack = ++q->seq;
+    r->ipc.powers[id].deadline_us = ms ? r->ipc.script_us + (uint64_t)ms * 1000 : 0;
+    return true;
+}
+
+static bool clear_powers(void *ctx)
+{
+    Receiver *r = ctx;
+    memset(r->ipc.powers, 0, sizeof(r->ipc.powers));
+    return true;
+}
+
 static size_t trigger(void *ctx, const char *json, char *out, size_t cap)
 {
     Receiver *r = ctx;
     StreamTriggerOps ops = {.ctx = r, .creator = accept_creator};
+    if (r->world.host.clear_powers) ops.power = accept_power;
     return stream_trigger_dispatch(&r->menu, &ops, r->now, world_plane, &r->world, json, out, cap);
 }
 
@@ -60,11 +90,11 @@ static size_t status(void *ctx, char *out, size_t cap)
     if (!stream_status_json(&r->menu, state, sizeof(state))) return 0;
     int n = snprintf(out, cap, "{\"simulated\":true,\"pin_required\":%s,\"stream\":%s,\"planes\":%u,"
                      "\"storm\":%s,\"water\":%.2f,\"dog\":%s,\"moves\":%u,\"lights\":%u,"
-                     "\"restored\":%s}\n", r->menu.pairing_pin[0] ? "true" : "false", state, w->planes,
+                     "\"restored\":%s", r->menu.pairing_pin[0] ? "true" : "false", state, w->planes,
                      w->current == w->host.storm ? "true" : "false", (double)w->height,
                      w->avatar.model == w->host.dog.model ? "true" : "false", w->moves, w->lights,
                      !r->menu.active && world_restored(w) ? "true" : "false");
-    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+    return stream_finish_status(&r->menu, &r->ipc, r->now, out, cap, n);
 }
 
 static void advance(Receiver *r, uint64_t now)
@@ -72,6 +102,7 @@ static void advance(Receiver *r, uint64_t now)
     while (r->now < now) {
         uint64_t dt = now - r->now > 16 ? 16 : now - r->now;
         r->now += dt;
+        r->ipc.script_us += dt * 1000u;
         world_advance(&r->world, (float)dt / 1000);
         stream_tick(&r->menu, r->now);
     }
@@ -88,6 +119,7 @@ int main(int argc, char **argv)
     }
     Receiver r = {0};
     world_init(&r.world);
+    if (modules) r.world.host.clear_powers = clear_powers;
     if (!stream_bind(&r.menu, plane_only ? NULL : &r.world.host) ||
         !stream_set_remote(&r.menu, true, 0)) return 1;
     PhoneHttp http = PHONE_HTTP_CLOSED;

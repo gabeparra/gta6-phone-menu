@@ -394,6 +394,14 @@ static void test_teleports(void)
     CHECK(no_fall && ipc.sjump_nofall_on);
     clear_legacy(&shared, &ipc);
     CHECK(!no_fall && !ipc.drop_until && !ipc.sjump_deadline_us);
+    visit(CREATOR_PRESET, PLACE_SPACE_DROP);
+    moves_before = coords;
+    cancel_travel(&shared, &ipc, ped, false);
+    CHECK(coords == moves_before);
+    cancel_travel(&shared, &ipc, ped, true);
+    CHECK(coords == moves_before + 1 && move_z == f32_bits(pos[2] + 1));
+    clear_legacy(&shared, &ipc);
+    CHECK(!ipc.drop_until && !no_fall);
 }
 
 static void test_alerts(void)

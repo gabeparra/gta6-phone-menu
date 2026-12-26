@@ -38,10 +38,11 @@ typedef struct {
     size_t (*max_stats_cb)(void *ctx, bool start, char *out, size_t cap);
     // Empty id requests the catalog. Remote control is opt-in.
     size_t (*stream_cb)(void *ctx, const char *id, char *out, size_t cap);
-    // Unified POST /trigger JSON receiver envelope for local HTTP stream clients.
+    // Unified POST /trigger JSON receiver envelope (GiftBridge Studio contract).
     size_t (*trigger_cb)(void *ctx, const char *json_body, char *out, size_t cap);
-    // Extended capability catalog for GET /trigger/actions discovery.
+    // Extended capability catalog for GET /trigger/actions (GiftBridge Beta discovery).
     size_t (*trigger_catalog_cb)(void *ctx, char *out, size_t cap);
+    int (*addon_cb)(void *ctx, const char *method, const char *path, char *out, size_t cap);
     bool (*cmd_cb)(void *ctx, const char *cmd, int val);
     // Debug builds only (PHONE_DEBUG_HTTP): GET /debug[/<query>] diagnostics for hardware bring-up.
     size_t (*debug_cb)(void *ctx, const char *query, char *out, size_t cap);

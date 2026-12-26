@@ -154,6 +154,37 @@ void waypoint_tick(PhoneShared *s, StreamIpcBlock *st, uint8_t *ped, bool cancel
 }
 
 static __attribute__((noinline))
+void land_drop(uint64_t base, StreamIpcBlock *st)
+{
+    // Soft landing, 50 m up. Neither the No Fall flag nor a touchdown grace survived a
+    // terminal-velocity impact ("wasted"), and the ped god flag crashed the game when set from this
+    // thread. Stop the fall and put the player back where the drop started.
+    uint64_t args[8], ret[4];
+    cave_zero_u64(args, 8);
+    args[0] = st->legacy_owner[0];
+    args[1] = st->legacy_owner[1];
+    native_call(base, GTA6_NAT_SET_ENT_VELOCITY, args, 4, ret);
+    args[2] = pack_f32_pair(st->drop_home[0], st->drop_home[1]);
+    args[3] = f32_bits(st->drop_home[2] + scalar(1));
+    args[4] = GTA6_KEEP_HEADING_BITS;
+    native_call(base, GTA6_NAT_SET_ENT_COORDS, args, 8, ret);
+    // A player rescued from a frozen drop stayed frozen a metre above the plaza until the next
+    // teleport. Wake his physics so he settles onto the ground.
+    args[2] = args[3] = args[4] = 0;
+    native_call(base, GTA6_NAT_ACTIVATE_PHYSICS, args, 2, ret);
+}
+
+// Cancel only on the same live actor. Removing No Fall mid-skydive without
+// first landing can leave the player falling at terminal velocity.
+static inline void cancel_travel(PhoneShared *s, StreamIpcBlock *st, uint8_t *ped, bool on_foot)
+{
+    if (st->wp_active) waypoint_tick(s, st, ped, true);
+    if (on_foot && st->drop_until && st->drop_airborne != 2 && st->drop_home[2] > scalar(-30000) &&
+        resolve_guid(s->eboot_base, st->legacy_owner) == ped)
+        land_drop(s->eboot_base, st);
+}
+
+static __attribute__((noinline))
 void drop_tick(PhoneShared *s, StreamIpcBlock *st, uint8_t *ped)
 {
     if (!st->drop_until || !ped) return;
@@ -178,22 +209,7 @@ void drop_tick(PhoneShared *s, StreamIpcBlock *st, uint8_t *ped)
         if (!st->drop_airborne) st->drop_airborne = 1;
     } else if (st->drop_airborne == 1) {
         if (soft) {
-            // Soft landing, 50 m up. Neither the No Fall flag nor a touchdown grace survived a
-            // terminal-velocity impact ("wasted"), and the ped god flag crashed the game when set from this
-            // thread. Stop the fall and put the player back where the drop started.
-            uint64_t args[8], ret[4];
-            cave_zero_u64(args, 8);
-            args[0] = st->legacy_owner[0];
-            args[1] = st->legacy_owner[1];
-            native_call(base, GTA6_NAT_SET_ENT_VELOCITY, args, 4, ret);
-            args[2] = pack_f32_pair(st->drop_home[0], st->drop_home[1]);
-            args[3] = f32_bits(st->drop_home[2] + scalar(1));
-            args[4] = GTA6_KEEP_HEADING_BITS;
-            native_call(base, GTA6_NAT_SET_ENT_COORDS, args, 8, ret);
-            // A player rescued from a frozen drop stayed frozen a metre above the plaza until the next
-            // teleport. Wake his physics so he settles onto the ground.
-            args[2] = args[3] = args[4] = 0;
-            native_call(base, GTA6_NAT_ACTIVATE_PHYSICS, args, 2, ret);
+            land_drop(base, st);
         }
         // Touchdown. The game applies a fall after the tick that first reports the ground, so the protection
         // stays for three more seconds and the deadline above ends it.

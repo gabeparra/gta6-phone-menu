@@ -42,10 +42,25 @@
 #define GTA6_RVA_LOCAL_PLAYER_VEH        UINT64_C(0x0DCEBCE0) // CVehicle*
 #define GTA6_RVA_PHYSICS_LOCK_SINGLETON  UINT64_C(0x0E6B6F10)
 #define GTA6_RVA_ENTITY_POOLS            UINT64_C(0x0E799500)
+// Flying Cars, PPSA38500 01.002.001. Checked individually on attachment.
+#define GTA6_VTBL_VEH_AUTOMOBILE         UINT64_C(0x0A38D858)
+#define GTA6_VTBL_VEH_BOAT               UINT64_C(0x0A38E198)
+#define GTA6_VTBL_VEH_HELI               UINT64_C(0x0A38E638)
+#define GTA6_VTBL_VEH_PLANE              UINT64_C(0x0A38EAF8)
+#define GTA6_RVA_PED_IN_SEAT             UINT64_C(0x06D9CAF0)
+#define GTA6_RVA_IN_AIR                  UINT64_C(0x06B5BD00)
+#define GTA6_RVA_HEIGHT_ABOVE_GROUND     UINT64_C(0x06B6CD60)
+#define GTA6_RVA_ON_ALL_WHEELS           UINT64_C(0x06D9FF40)
+#define GTA6_RVA_SUPPRESS_CRIME_FRAME    UINT64_C(0x06BBE1F0)
+#define GTA6_RVA_SPEECH_CONTEXT          UINT64_C(0x06AD5690)
+#define GTA6_RVA_IS_AMBIENT_SPEECH       UINT64_C(0x06ACF5C0)
+#define GTA6_RVA_IS_SCRIPTED_SPEECH      UINT64_C(0x06ACFEB0)
+#define GTA6_RVA_STOP_AMBIENT_SPEECH     UINT64_C(0x06ADD730)
+
 #define GTA6_RVA_VEHICLE_POOL_PTR        UINT64_C(0x0E799510) // EntityPools[2] (CVehicle pool)
 
 // Scaleform UI / HUD movie registry & hooks (PPSA38500 v01.002.001)
-// Previous completed camera render slot, 0x730 bytes per camera.
+// Beta 0.15. Previous completed render slot, 0x730 bytes per camera.
 #define GTA6_RVA_CAM_RENDER_SLOT         UINT64_C(0x0E6B6FE8)
 #define GTA6_RVA_CAM_VIEW_BUF            UINT64_C(0x0DCC8350)
 #define GTA6_RVA_UI_MOVIE_LIST           UINT64_C(0x0E76F4D0)
@@ -172,7 +187,8 @@
 #define GTA6_NAT_SET_VEH_PAINT           UINT64_C(0x06D93A60) // argc=3: {guid0, guid1, paint_hash}
 #define GTA6_NAT_GET_LAST_VEHICLE        UINT64_C(0x06D9F040) // argc=0 -> veh_guid[2]
 
-// Props, teleports, HUD alerts, and audio cues (PPSA38500 v01.002.001).
+// Beta 0.12. Direct engine addresses in the reference include the 0x400000
+// image base. Native dispatcher operands are already relative. See the audit.
 #define GTA6_RVA_OBJECT_QUEUE           UINT64_C(0x0D7000C0)
 #define GTA6_RVA_OBJECT_TOKEN           UINT64_C(0x00161A70)
 #define GTA6_RVA_CREATE_OBJECT          UINT64_C(0x01BD8210)
@@ -210,7 +226,8 @@
 #define GTA6_KEEP_HEADING_BITS          UINT32_C(0x4E6E6B28)
 #define GTA6_CUE_VOLUME_BITS            UINT32_C(0xC2C80000)
 
-// Garage appearance, ped pools, scripted cameras, and raycasts (PPSA38500 v01.002.001).
+// Beta 0.11. Reference sites and argument layouts in docs/stream-effects.md.
+// Direct absolute references in the ELF use a 0x400000 image base.
 #define GTA6_RVA_VEH_APPEARANCE         UINT64_C(0x0069CB50)
 #define GTA6_RVA_ITEM_INDEX_PTR         UINT64_C(0x0CC65280)
 #define GTA6_RVA_ITEM_BASE_PTR          UINT64_C(0x0E67DAC0)
@@ -259,52 +276,52 @@
 #define GTA6_MODEL_PELICAN              UINT64_C(0xD955E0D015E02B62)
 #define GTA6_MODEL_DEER                 UINT64_C(0xF66D786383A564C6)
 
-// Script-thread powers natives (PPSA38500 v01.002.001).
+// Beta 0.10. Call-site addresses in menu.elf .text were checked against menu.asm.
 // Handlers receive NativeCallCtx. Each entity GUID occupies two u64 slots.
-#define GTA6_NAT_GET_SCRIPT_PED            UINT64_C(0x06C7C1D0) // 0 -> ped GUID
-#define GTA6_NAT_APPLY_PED_VARIATION       UINT64_C(0x06BACBF0) // 5: ped, var0, var1, 0
-#define GTA6_NAT_REFILL_STAMINA            UINT64_C(0x06C41890) // 3: ped, 1.0f
-#define GTA6_NAT_SET_TIME_SCALE            UINT64_C(0x06BC4840) // 1: f32 scale
-#define GTA6_NAT_IS_RUNNING                UINT64_C(0x06D20250) // 2: ped -> bool
-#define GTA6_NAT_SET_DRUNK                 UINT64_C(0x06C36950) // 4: ped, on, f32 strength
-#define GTA6_NAT_CAM_SHAKING               UINT64_C(0x06B1C0A0) // 0 -> bool
-#define GTA6_NAT_SHAKE_CAM                 UINT64_C(0x06B1A130) // 2: hash, 1.0f
-#define GTA6_NAT_STOP_CAM_SHAKE            UINT64_C(0x06B1CD30) // 1: 1
-#define GTA6_NAT_IS_VISIBLE                UINT64_C(0x06B5E3A0) // 2: entity -> bool
-#define GTA6_NAT_SET_VISIBLE               UINT64_C(0x06B60110) // 3: entity, visible
-#define GTA6_NAT_SET_HEALTH_ZERO           UINT64_C(0x06B5E690) // 7: ped, 0, 0, 0, 0, 0
-#define GTA6_NAT_GET_PED_FLAG              UINT64_C(0x06C3D8F0) // 3: ped, flag -> bool
-#define GTA6_NAT_SET_PED_FLAG              UINT64_C(0x06C3EE80) // 4: ped, flag, value
-#define GTA6_NAT_SET_SEATBELT              UINT64_C(0x06AF5060) // 3: ped, on
-#define GTA6_NAT_GET_ENGINE_HEALTH         UINT64_C(0x06DA5580) // 2: vehicle -> f32
-#define GTA6_NAT_SET_ENGINE_HEALTH         UINT64_C(0x06DA6780) // 3: vehicle, f32 health
-#define GTA6_NAT_REPAIR_BODY               UINT64_C(0x06DA1450) // 3: vehicle, 1.0f
-#define GTA6_NAT_REPAIR_PARTS              UINT64_C(0x06DB2700) // 3: vehicle, 1.0f
-#define GTA6_NAT_FIX_TYRE                  UINT64_C(0x06D9EA20) // 3: vehicle, index 0..7
-#define GTA6_NAT_FIX_ENGINE                UINT64_C(0x06DA3FA0) // 3: vehicle, 0
-#define GTA6_NAT_FIX_VEHICLE               UINT64_C(0x06D95430) // 2: vehicle
-#define GTA6_NAT_WASH_VEHICLE              UINT64_C(0x06D91510) // 2: vehicle
-#define GTA6_NAT_UPRIGHT_VEHICLE           UINT64_C(0x06DB2690) // 5: vehicle, 1, 0, 0
-#define GTA6_NAT_EXPLODE_VEHICLE           UINT64_C(0x06D92A70) // 6: vehicle, 1, 0, 0, 0
-#define GTA6_NAT_DAMAGE_VEH_PART           UINT64_C(0x04EF2620) // 9: vehicle, part, 1.0f, 1, 0, 0, 0, 0
-#define GTA6_NAT_SET_ANGULAR_VELOCITY      UINT64_C(0x06B64820) // 4: entity, xy, z
-#define GTA6_NAT_INFINITE_AMMO             UINT64_C(0x06D7CBC0) // 3: ped, on
-#define GTA6_NAT_NO_RELOAD                 UINT64_C(0x06D83800) // 3: ped, on
-#define GTA6_NAT_EVERYONE_FLEES            UINT64_C(0x06BC04F0) // 2: ped, each frame
-#define GTA6_NAT_PED_DENSITY_A             UINT64_C(0x06C65DA0) // 1: 0, each frame
-#define GTA6_NAT_PED_DENSITY_B             UINT64_C(0x06C6A230) // 1: 0, each frame
-#define GTA6_NAT_PED_DENSITY_C             UINT64_C(0x06C6ABE0) // 1: 0, each frame
-#define GTA6_NAT_TRAFFIC_DENSITY           UINT64_C(0x06DC3B10) // 1: 0, each frame
-#define GTA6_NAT_BLACKOUT                  UINT64_C(0x06B80110) // 1: off/on
-#define GTA6_NAT_EXPLOSION_FX              UINT64_C(0x06B55D00) // 8: xy, z, type, 0, damage, sound, hidden, shake
+#define GTA6_NAT_GET_SCRIPT_PED            UINT64_C(0x06C7C1D0) // 5c5b5 | 0 -> ped GUID
+#define GTA6_NAT_APPLY_PED_VARIATION       UINT64_C(0x06BACBF0) // 2627d | 5: ped, var0, var1, 0
+#define GTA6_NAT_REFILL_STAMINA            UINT64_C(0x06C41890) // 9b71 | 3: ped, 1.0f
+#define GTA6_NAT_SET_TIME_SCALE            UINT64_C(0x06BC4840) // accd | 1: f32 scale
+#define GTA6_NAT_IS_RUNNING                UINT64_C(0x06D20250) // a350 | 2: ped -> bool
+#define GTA6_NAT_SET_DRUNK                 UINT64_C(0x06C36950) // 336e8 | 4: ped, on, f32 strength
+#define GTA6_NAT_CAM_SHAKING               UINT64_C(0x06B1C0A0) // 335ee | 0 -> bool
+#define GTA6_NAT_SHAKE_CAM                 UINT64_C(0x06B1A130) // 3363d | 2: hash, 1.0f
+#define GTA6_NAT_STOP_CAM_SHAKE            UINT64_C(0x06B1CD30) // 335b1 | 1: 1
+#define GTA6_NAT_IS_VISIBLE                UINT64_C(0x06B5E3A0) // 2c2d3 | 2: entity -> bool
+#define GTA6_NAT_SET_VISIBLE               UINT64_C(0x06B60110) // 2c2f2 | 3: entity, visible
+#define GTA6_NAT_SET_HEALTH_ZERO           UINT64_C(0x06B5E690) // 2cd78 | 7: ped, 0, 0, 0, 0, 0
+#define GTA6_NAT_GET_PED_FLAG              UINT64_C(0x06C3D8F0) // 9c152 | 3: ped, flag -> bool
+#define GTA6_NAT_SET_PED_FLAG              UINT64_C(0x06C3EE80) // 9c1a5 | 4: ped, flag, value
+#define GTA6_NAT_SET_SEATBELT              UINT64_C(0x06AF5060) // 9c182 | 3: ped, on
+#define GTA6_NAT_GET_ENGINE_HEALTH         UINT64_C(0x06DA5580) // 99111 | 2: vehicle -> f32
+#define GTA6_NAT_SET_ENGINE_HEALTH         UINT64_C(0x06DA6780) // 99144 | 3: vehicle, f32 health
+#define GTA6_NAT_REPAIR_BODY               UINT64_C(0x06DA1450) // 18c1c | 3: vehicle, 1.0f
+#define GTA6_NAT_REPAIR_PARTS              UINT64_C(0x06DB2700) // 18c2e | 3: vehicle, 1.0f
+#define GTA6_NAT_FIX_TYRE                  UINT64_C(0x06D9EA20) // 18c58 | 3: vehicle, index 0..7
+#define GTA6_NAT_FIX_ENGINE                UINT64_C(0x06DA3FA0) // 18c9d | 3: vehicle, 0
+#define GTA6_NAT_FIX_VEHICLE               UINT64_C(0x06D95430) // 18cc0 | 2: vehicle
+#define GTA6_NAT_WASH_VEHICLE              UINT64_C(0x06D91510) // 1844f | 2: vehicle
+#define GTA6_NAT_UPRIGHT_VEHICLE           UINT64_C(0x06DB2690) // 181ff | 5: vehicle, 1, 0, 0
+#define GTA6_NAT_EXPLODE_VEHICLE           UINT64_C(0x06D92A70) // 181fa | 6: vehicle, 1, 0, 0, 0
+#define GTA6_NAT_DAMAGE_VEH_PART           UINT64_C(0x04EF2620) // 6d982 | 9: vehicle, part, 1.0f, 1, 0, 0, 0, 0
+#define GTA6_NAT_SET_ANGULAR_VELOCITY      UINT64_C(0x06B64820) // 44bc8 | 4: entity, xy, z
+#define GTA6_NAT_INFINITE_AMMO             UINT64_C(0x06D7CBC0) // 18fe9 | 3: ped, on
+#define GTA6_NAT_NO_RELOAD                 UINT64_C(0x06D83800) // 19053 | 3: ped, on
+#define GTA6_NAT_EVERYONE_FLEES            UINT64_C(0x06BC04F0) // 3355c | 2: ped, each frame
+#define GTA6_NAT_PED_DENSITY_A             UINT64_C(0x06C65DA0) // 13410 | 1: 0, each frame
+#define GTA6_NAT_PED_DENSITY_B             UINT64_C(0x06C6A230) // 13426 | 1: 0, each frame
+#define GTA6_NAT_PED_DENSITY_C             UINT64_C(0x06C6ABE0) // 13439 | 1: 0, each frame
+#define GTA6_NAT_TRAFFIC_DENSITY           UINT64_C(0x06DC3B10) // 1344c | 1: 0, each frame
+#define GTA6_NAT_BLACKOUT                  UINT64_C(0x06B80110) // 310b8 | 1: off/on
+#define GTA6_NAT_EXPLOSION_FX              UINT64_C(0x06B55D00) // 6c9a8 | 8: xy, z, type, 0, damage, sound, hidden, shake
 
-// Wardrobe, lighting, and vehicle seat structure offsets (PPSA38500 v01.002.001).
+// Direct reads use the reference image base 0x400000 (4b35b, 6109d, 3107d).
 #define GTA6_RVA_OUTFIT_TABLE_PTR         UINT64_C(0x0B10C730)
 #define GTA6_RVA_LIGHTS_ENABLED           UINT64_C(0x0A912C54)
-#define GTA6_MODEL_OUTFIT_KEY_OFF         0x68u // model info outfit key
+#define GTA6_MODEL_OUTFIT_KEY_OFF         0x68u // model info, 26174 / 4bba7
 #define GTA6_STORY_MODEL_A                UINT64_C(0x6B13B6B43F959856)
 #define GTA6_STORY_MODEL_B                UINT64_C(0xFBF1DAE41545B75D)
-#define GTA6_SEATS_HANDLES_OFF            0x84u // 16 u32 seat handle slots
+#define GTA6_SEATS_HANDLES_OFF            0x84u // 5ea4c..5ea5b, 16 u32 slots
 #define GTA6_DRUNK_CAM_HASH               UINT32_C(0x38208C89)
 #define GTA6_TYRE_DAMAGE_HASH             UINT32_C(0x85BE39BE)
 

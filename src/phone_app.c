@@ -559,6 +559,8 @@ void phone_app_init(PhoneApp *app)
     app->slow_percent = 35;
     app->animal_count = 3;
     app->boost_percent = 25;
+    app->catapult_height = CATAPULT_DEFAULT;
+    app->traffic_speed = TURBO_DEFAULT;
     app->garage_slot = 1;
     app->font_id = 14;      // GTA VI robin_pro_bold (crisp app menu headers/rows)
     app->pill_font_id = 15; // GTA VI robin_pro_regular (matches unbolded stock app pill names)
@@ -941,6 +943,14 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
         } else if (power == SP_SCREEN_GRADING && delta) {
             app->grade = (app->grade + GRADE_COUNT + delta) % GRADE_COUNT;
             app->dirty = true;
+        } else if ((power == SP_VEHICLE_CATAPULT || power == SP_TRAFFIC_TURBO) && delta) {
+            bool car = power == SP_VEHICLE_CATAPULT;
+            int *setting = car ? &app->catapult_height : &app->traffic_speed;
+            int low = car ? CATAPULT_MIN : TURBO_MIN, high = car ? CATAPULT_MAX : TURBO_MAX;
+            *setting += delta * 5;
+            if (*setting < low) *setting = low;
+            if (*setting > high) *setting = high;
+            app->dirty = true;
         } else if (power == SP_TOP_SPEED_BOOST && delta) {
             app->boost_percent = 5 + (app->boost_percent - 5 + 100 + 5 * delta) % 100;
             app->dirty = true;
@@ -957,7 +967,10 @@ PhoneAppOutput phone_app_step(PhoneApp *app, const PhoneAppInput *in)
                             power == SP_VEHICLE_STANCE ? app->stance :
                             power == SP_SCREEN_GRADING ? app->grade :
                             power == SP_TOP_SPEED_BOOST ? app->boost_percent :
-                            power == SP_SPAWN_GARAGE_CAR ? app->garage_slot : 0;
+                            power == SP_VEHICLE_CATAPULT ? app->catapult_height :
+                            power == SP_TRAFFIC_TURBO ? app->traffic_speed :
+                            power == SP_SPAWN_GARAGE_CAR ? app->garage_slot :
+                            (int)stream_chaos_value(power, 0, 0);
         }
     } else switch (frame->page) {
     case PHONE_PAGE_ROOT:
@@ -1645,6 +1658,10 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 snprintf(val_txt, sizeof(val_txt), "%s", stream_stances[app->stance]);
             } else if (power == SP_SCREEN_GRADING) {
                 snprintf(val_txt, sizeof(val_txt), "%s", stream_grades[app->grade]);
+            } else if (power == SP_VEHICLE_CATAPULT) {
+                snprintf(val_txt, sizeof(val_txt), "%d m", app->catapult_height);
+            } else if (power == SP_TRAFFIC_TURBO) {
+                snprintf(val_txt, sizeof(val_txt), "%d m/s", app->traffic_speed);
             } else if (power == SP_TOP_SPEED_BOOST) {
                 snprintf(val_txt, sizeof(val_txt), "+%d%%", app->boost_percent);
             } else if (power == SP_SPAWN_GARAGE_CAR) {
@@ -2255,8 +2272,11 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 snprintf(val_txt, sizeof(val_txt), "%s", light ? "On" : "Off");
             } else {
                 StreamId id = stream_row(in, r);
-                label = stream_labels[id].label;
-                if (id == in->stream.active) {
+                label = id == FX_CLEAR ? "All Clear" : stream_labels[id].label;
+                if (id == FX_CLEAR) {
+                    light = in->powers.active_count != 0;
+                    snprintf(val_txt, sizeof(val_txt), "%u active", in->powers.active_count);
+                } else if (id == in->stream.active) {
                     light = 1;
                     if (in->stream.phase == FX_STARTING) snprintf(val_txt, sizeof(val_txt), "Wait");
                     else if (in->stream.seconds) snprintf(val_txt, sizeof(val_txt), "%us", in->stream.seconds);
@@ -2264,8 +2284,7 @@ uint32_t phone_app_build_ui(const PhoneApp *app,
                 } else if (id == FX_PLANE && in->plane_wait) {
                     snprintf(val_txt, sizeof(val_txt), "%us", in->plane_wait);
                 } else {
-                    const char *hint = id == FX_CLEAR ? (in->stream.seconds || in->powers.available ? "Stop" : in->stream.active ? "Wait" : "Idle") :
-                        in->stream.active ? "Busy" : "Run";
+                    const char *hint = in->stream.active ? "Busy" : "Run";
                     snprintf(val_txt, sizeof(val_txt), "%s", hint);
                 }
             }

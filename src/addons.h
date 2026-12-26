@@ -5,16 +5,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Optional external mod & patch integrations (auto-detected at runtime; ZERO hard dependency!).
-//   1. gta6-flying-cars            -> loopback HTTP 127.0.0.1:9136
-//   2. gta6-physique               -> loopback HTTP 127.0.0.1:9138
+// Built-in gameplay features with optional standalone providers and patch detection.
+//   1. gta6-flying-cars            -> optional loopback HTTP 127.0.0.1:9136
+//   2. gta6-physique               -> optional loopback HTTP 127.0.0.1:9138
 //   3. ZiZc3/VI-Patch              -> eboot.bin & RW BSS signature/row detection
 //   4. Eizovoid/gta-vi-ps5-patches -> eboot.bin & RW state signature detection
 
 #define FLYING_CARS_HTTP_PORT 9136
 #define PHYSIQUE_HTTP_PORT    9138
 
-// --- 1. Flying Cars Optional Add-On ---
+// --- 1. Flying Cars ---
 enum { FLY_PRESET_COUNT = 4 };
 
 typedef struct {
@@ -27,6 +27,7 @@ typedef struct {
 
 typedef struct {
     bool detected;
+    bool builtin;
     bool attached;
     bool in_gameplay;
     bool in_vehicle;
@@ -120,7 +121,7 @@ typedef struct {
     bool fps_counter_visible;
 } Ps5PatchesAddon;
 
-// --- 1b. Physique / Body Shape Optional Add-On (127.0.0.1:9138) ---
+// --- 1b. Physique / Body Shape ---
 enum {
     PHYS_FAT_TIER_COUNT    = 7, // Stock, Lean, Soft, Chubby, Heavy, Plus Max, Ultra
     PHYS_MUSCLE_TIER_COUNT = 5, // Stock, Athletic, Bodybuilder, Hulk, Max
@@ -138,6 +139,7 @@ typedef struct {
 
 typedef struct {
     bool detected;
+    bool builtin;
     bool attached;
     bool heap_scanned;
     uint32_t verified_clusters;
@@ -216,6 +218,7 @@ typedef enum {
 } Ps5PatchItemId;
 
 void addons_init(AddonState *a);
+size_t addons_status_json(const AddonState *a, char *out, size_t cap);
 bool addons_any_detected(const AddonState *a);
 // Keep the last good menu through two missed status polls.
 bool addons_poll_expired(unsigned *misses, bool success);

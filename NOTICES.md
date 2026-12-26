@@ -31,7 +31,7 @@ make -C sdk-4122b714c7e7a9449d403812b9d640bf7a55af3f DESTDIR="$PWD/local-sdk" in
 PS5_PAYLOAD_SDK="$PWD/local-sdk" make test ps5 inspect
 ```
 
-Compiler versions and build paths can change the resulting bytes. The license texts and notices are readable with `readelf -p .license -p .gpl3 -p .notices build/gta6-phone-menu.elf`.
+Compiler versions and build paths can change the resulting bytes. The license texts and notices are readable with `readelf -p .license -p .kerosene -p .physique -p .gpl3 -p .notices build/gta6-phone-menu.elf`.
 
 ## Game and screenshots
 
@@ -59,11 +59,15 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
+## Flying Cars
+
+The [Flying Cars](https://github.com/gabeparra/gta6-flying-cars) controller, physics, native effects, tests and related code use the same [MIT license](LICENSE) as the menu. The original flight model takes inspiration from the classic RIPAZHA cheat. It calculates lift, drag, thrust and steering from the car's movement and controller input. Thanks to [VI-Patch](https://github.com/ZiZc3/VI-Patch), [vice-suite](https://github.com/voidgrain/vice-suite), [basic-menu-src](https://github.com/insertwhatever/basic-menu-src) and [Kuroosh](https://github.com/Kuroosh/vice-mod-menu-ps5) for the game address references, and [ragetools](https://github.com/ragetools/vi-data) for the airport boundary data.
+
 ## Physique
 
 Special thanks to **[sweetbellly](https://github.com/sweetbellly)** for creating [Heavy Weight](https://github.com/sweetbellly/heavy-weight-kerosene) for Kerosene. Their mod adds ten weight stages for Jason and Lucia and inspired **Fat Presets** on PS5.
 
-The phone sends your selection to the separate `gta6-physique` add-on. Physique defines six presets from Lean to Ultra. Stock restores the original values. The PS5 menu and add-on don't include Heavy Weight's code, preset files or face data.
+The built-in Physique probe, controls and tests carry the [Physique MIT notice](LICENSE.Physique). The control definitions also carry the [Kerosene MIT notice](LICENSE.Kerosene). Physique defines six presets from Lean to Ultra. Stock restores the original values. The PS5 menu and add-on don't include Heavy Weight's code, preset files or face data.
 
 Thanks to **KLVS and Z-ROX** for mapping the game's body controls and to **Modmee** for building the [Modmee Character Editor](https://github.com/Modmee/modmee-character-editor) on that research. [Heavy Weight's credits](https://github.com/sweetbellly/heavy-weight-kerosene/blob/main/CREDITS.txt) explain how their work reached the mod.
 

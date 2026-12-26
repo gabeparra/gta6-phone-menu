@@ -105,6 +105,7 @@ bool stream_start_avatar(StreamEffects *s, SceneAvatar target, uint64_t now, uin
     SceneOptions options = {.duration_ms = ms > 120000u ? 120000u : ms};
     if (!stream_available(s, FX_DOG) || s->active || now < s->next_request_ms || !ms ||
         !scene_begin(s, FX_DOG, now, target, options)) return false;
+    s->scene.avatar_power = true;
     s->next_request_ms = now + 1000;
     return true;
 }

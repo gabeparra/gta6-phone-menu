@@ -153,6 +153,8 @@ bool ps5_injector_init_stream_block(Ps5GameSession *sess, uint64_t stream_block_
 bool ps5_injector_read_stream_ipc(const Ps5GameSession *sess, StreamIpcBlock *out);
 bool ps5_injector_write_stream_ipc_range(const Ps5GameSession *sess, size_t offset,
                                          const void *src, size_t len);
+// Heap scans only consider resident pages. Never fault untouched regions into the game.
+bool ps5_read_resident(const Ps5GameSession *sess, uint64_t va, void *dst, size_t len);
 bool ps5_injector_read_mem(const Ps5GameSession *sess, uint64_t va, void *dst, size_t len);
 bool ps5_injector_write_mem(const Ps5GameSession *sess, uint64_t va, const void *src, size_t len);
 

@@ -2,6 +2,7 @@
 // host fixture with a recording native dispatcher. No external data in .cave.
 #ifndef CAVE_POWERS_H
 #define CAVE_POWERS_H
+#include "cave_weather.h"
 
 static __attribute__((noinline))
 uint64_t entity_call(uint64_t base, uint64_t rva, const uint64_t guid[2],
@@ -194,6 +195,90 @@ void burst_fx(uint64_t base, const float pos[3], uint32_t type, uint32_t damage,
     native_call(base, GTA6_NAT_EXPLOSION_FX, args, 8, ret);
 }
 
+// Reuse the lightning gun's blue-white light and zero-damage thunder.
+static __attribute__((noinline))
+void lightning_flash(uint64_t base, const float point[3])
+{
+    uint64_t args[7], ret[4];
+    args[0] = pack_f32_pair(point[0], point[1]);
+    args[1] = f32_bits(point[2] + scalar(2));
+    args[2] = 150;
+    args[3] = 200;
+    args[4] = 255;
+    args[5] = args[6] = 0x41400000;
+    native_call(base, GTA6_NAT_DRAW_LIGHT, args, 7, ret);
+    burst_fx(base, point, 0x15, 0, 1, 0);
+}
+
+// Both pulses are spatial. Only use them for the player's Ragdoll Now.
+static __attribute__((noinline))
+void stumble(uint64_t base, const uint64_t guid[2], const float pos[3], float x, float y)
+{
+    float hit[3] = {pos[0], pos[1], pos[2] - scalar(1)};
+    burst_fx(base, hit, 10, 0, 0, 1);
+    float behind = power_float(0x3ee66666);
+    hit[0] -= x * behind;
+    hit[1] -= y * behind;
+    hit[2] = pos[2] - power_float(0x3f333333);
+    burst_fx(base, hit, 12, 0x3ca3d70a, 0, 1);
+    set_velocity(base, guid, x * scalar(5), y * scalar(5), scalar(2));
+}
+
+static __attribute__((noinline))
+void wave_hit(uint64_t base, const uint64_t guid[2], const float pos[3],
+              float dx, float dy, unsigned strength, bool pedestrian)
+{
+    float dist = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(dx*dx + dy*dy)));
+    if (pedestrian && !strength) {
+        // Lift the target clear of ground locomotion before the impulse.
+        // Spatial pulses can alarm bystanders and stagger the player.
+        float x = dist > 0 ? dx / dist : scalar(1), y = dist > 0 ? dy / dist : 0;
+        float speed = scalar(10);
+        entity_call(base, GTA6_NAT_CLEAR_PED_TASKS, guid, 4, 0, 0);
+        entity_call(base, GTA6_NAT_SET_PED_CAN_RAGDOLL, guid, 3, 1, 0);
+        uint64_t args[8], ret[4];
+        cave_zero_u64(args, 8);
+        args[0] = guid[0];
+        args[1] = guid[1];
+        args[2] = pack_f32_pair(pos[0], pos[1]);
+        args[3] = f32_bits(pos[2] + scalar(3));
+        args[4] = GTA6_KEEP_HEADING_BITS;
+        native_call(base, GTA6_NAT_SET_ENT_COORDS, args, 8, ret);
+        entity_call(base, GTA6_NAT_ACTIVATE_PHYSICS, guid, 2, 0, 0);
+        set_velocity(base, guid, x * speed, y * speed, scalar(5));
+        entity_call(base, GTA6_NAT_SET_ANGULAR_VELOCITY, guid, 4,
+                    pack_f32_pair(y * scalar(-5), x * scalar(5)), 0);
+        return;
+    }
+    if (!(dist > 0)) return;
+    if (pedestrian) {
+        float feet[3] = {pos[0], pos[1], pos[2] - scalar(1)};
+        burst_fx(base, feet, 10, 0, 0, 1);
+    } else {
+        entity_call(base, GTA6_NAT_ACTIVATE_PHYSICS, guid, 2, 0, 0);
+    }
+    float speed = scalar((int)strength) / scalar(pedestrian ? 20 : 7);
+    float lift = scalar((int)strength) / scalar(pedestrian ? 40 : 16);
+    set_velocity(base, guid, dx / dist * speed, dy / dist * speed, lift);
+}
+
+static __attribute__((noinline))
+void spinout(uint64_t base, const uint8_t *car, const uint64_t guid[2], unsigned strength)
+{
+    const float *right = (const float *)(car + GTA6_ENT_XFORM_OFF);
+    const float *up = right + 8;
+    float v[3];
+    get_velocity(base, guid, v);
+    // Keep forward momentum and vertical motion. The brief side slip comes
+    // from the impulse itself, so there is no tyre or handling state to undo.
+    float slip = scalar((int)strength) / scalar(12);
+    float spin = scalar((int)strength) / scalar(30);
+    entity_call(base, GTA6_NAT_ACTIVATE_PHYSICS, guid, 2, 0, 0);
+    set_velocity(base, guid, v[0] + right[0]*slip, v[1] + right[1]*slip, v[2]);
+    entity_call(base, GTA6_NAT_SET_ANGULAR_VELOCITY, guid, 4,
+                pack_f32_pair(up[0]*spin, up[1]*spin), f32_bits(up[2]*spin));
+}
+
 static __attribute__((noinline))
 void trick_impulse(uint64_t base, const uint8_t *car, const uint64_t guid[2], uint32_t trick)
 {
@@ -234,6 +319,8 @@ void vehicle_once(uint64_t base, StreamPower id, const uint64_t guid[2], const u
         args[3] = 0x3F800000;
         args[4] = 1;
         native_call(base, GTA6_NAT_DAMAGE_VEH_PART, args, 9, ret);
+    } else if (id == SP_VEHICLE_SPINOUT) {
+        spinout(base, car, guid, value);
     } else if (id == SP_CAR_TRICK) {
         trick_impulse(base, car, guid, value);
     }
@@ -243,7 +330,8 @@ void vehicle_once(uint64_t base, StreamPower id, const uint64_t guid[2], const u
 static bool car_power(StreamPower id)
 {
     return (id >= SP_REPAIR_VEHICLE && id <= SP_RAINBOW_NEON && id != SP_SEATBELT) ||
-           id == SP_TOP_SPEED_BOOST || id == SP_VEHICLE_STANCE || id == SP_VEHICLE_WRAP;
+           id == SP_TOP_SPEED_BOOST || id == SP_VEHICLE_STANCE || id == SP_VEHICLE_WRAP ||
+           id == SP_VEHICLE_SPINOUT;
 }
 
 static bool live_entity(PhoneShared *s, const uint8_t *ent, uint32_t type)
@@ -254,7 +342,7 @@ static bool live_entity(PhoneShared *s, const uint8_t *ent, uint32_t type)
 }
 
 static __attribute__((noinline))
-bool empty_car(PhoneShared *s, const StreamVehSnap *car)
+bool eligible_car(PhoneShared *s, const StreamVehSnap *car, bool allow_driver)
 {
     uint8_t *ent = resolve_guid(s->eboot_base, car->guid);
     if ((uintptr_t)ent != car->ptr || !live_entity(s, ent, GTA6_HANDLE_TYPE_VEHICLE) ||
@@ -262,9 +350,17 @@ bool empty_car(PhoneShared *s, const StreamVehSnap *car)
     uint8_t *seats = ((GetCompFn)(s->eboot_base + GTA6_RVA_VEH_GET_SEATS))(handle_of(ent));
     if (!seats || !vma_r(s, (uintptr_t)seats, GTA6_SEATS_HANDLES_OFF + 64)) return false;
     const uint32_t *handles = (const uint32_t *)(seats + GTA6_SEATS_HANDLES_OFF);
-    for (unsigned i = 0; i < 16; ++i)
-        if ((handles[i] & 0x1ffffu) != 0x1ffffu) return false;
+    for (unsigned i = 0; i < 16; ++i) {
+        if ((handles[i] & 0x1ffffu) == 0x1ffffu) continue;
+        // Only the road effects may move a lone ambient driver.
+        if (!allow_driver || i || !handles[i] || handles[i] == s->ped_handle) return false;
+    }
     return true;
+}
+
+static bool empty_car(PhoneShared *s, const StreamVehSnap *car)
+{
+    return eligible_car(s, car, false);
 }
 
 #include "cave_sandbox.h"
@@ -275,7 +371,7 @@ void stop_power(PhoneShared *s, StreamIpcBlock *st, StreamPower id)
     PowerState *p = &st->powers[id];
     if (!p->deadline_us) return;
     p->deadline_us = 0;
-    if (id >= SP_SWAP_ANIMAL) {
+    if (id >= SP_VEHICLE_WRAP) {
         sandbox_stop(s, st, id);
         return;
     }
@@ -284,7 +380,10 @@ void stop_power(PhoneShared *s, StreamIpcBlock *st, StreamPower id)
     if (id == SP_RAINING_ANIMALS) clear_animals(s, st);
     if (id == SP_SLOW_MOTION) scalar_call(base, GTA6_NAT_SET_TIME_SCALE, 0x3f800000);
     if (id == SP_BLACKOUT) scalar_call(base, GTA6_NAT_BLACKOUT, p->saved);
-    if (id == SP_DRUNK_MODE && p->applied) scalar_call(base, GTA6_NAT_STOP_CAM_SHAKE, 1);
+    if (id == SP_DRUNK_MODE && p->applied) {
+        scalar_call(base, GTA6_NAT_STOP_CAM_SHAKE, 1);
+        cave_arm_rumble_stop(s, 12u);
+    }
     // Always undo globals. Entity restores require the original live GUID.
     uint8_t *ent = resolve_guid(base, p->owner);
     if (!live_entity(s, ent, car_power(id) ? GTA6_HANDLE_TYPE_VEHICLE : GTA6_HANDLE_TYPE_PED)) return;
@@ -361,6 +460,19 @@ void start_power(PhoneShared *s, StreamIpcBlock *st, StreamPower id, uint8_t *pe
     const PowerRequest *req = &st->requests[id];
     uint32_t ms = req->duration_ms;
     p->value = req->value;
+    if (id >= SP_SHOCKWAVE && id <= SP_VEHICLE_SPINOUT) {
+        if (ms || !valid_chaos_value(id, p->value)) return;
+        if (id != SP_VEHICLE_SPINOUT) {
+            scan_peds(s, st, ped, p->value);
+            // Defer the vehicle half to the fresh scan later in this tick.
+            if (id == SP_SHOCKWAVE) p->applied = 1;
+            return;
+        }
+    }
+    if (id == SP_MOON_GRAVITY) {
+        if (ms > 60000u) return;
+        p->applied = 0;
+    }
     uint8_t *ent = ped;
     if (car_power(id)) {
         uint64_t args[3] = {guid[0], guid[1], 0};
@@ -409,16 +521,8 @@ void start_power(PhoneShared *s, StreamIpcBlock *st, StreamPower id, uint8_t *pe
         if (on_foot && st->no_ragdoll_deadline_us <= st->script_us && !st->powers[SP_PED_GOD_MODE].deadline_us &&
             !(st->keep_flags & KEEP_PED_GOD) &&
             !st->powers[SP_FORCEFIELD].deadline_us) {
-            float hit[3] = {pos[0], pos[1], pos[2] - scalar(1)};
-            burst_fx(base, hit, 10, 0, 0, 1);
             const float *fwd = (const float *)(ped + GTA6_ENT_XFORM_OFF + 16);
-            float behind = power_float(0x3ee66666);
-            hit[0] -= fwd[0] * behind;
-            hit[1] -= fwd[1] * behind;
-            hit[2] = pos[2] - power_float(0x3f333333);
-            // Keep the reference damage scale. Velocity supplies the forward stumble.
-            burst_fx(base, hit, 12, 0x3ca3d70a, 0, 1);
-            set_velocity(base, guid, fwd[0] * scalar(5), fwd[1] * scalar(5), power_float(0x40000000));
+            stumble(base, guid, pos, fwd[0], fwd[1]);
         }
         return;
     } else if (id == SP_SUICIDE) {
@@ -429,7 +533,7 @@ void start_power(PhoneShared *s, StreamIpcBlock *st, StreamPower id, uint8_t *pe
     p->owner[0] = guid[0];
     p->owner[1] = guid[1];
     p->deadline_us = st->script_us + (uint64_t)ms * 1000;
-    if (id >= SP_SWAP_ANIMAL) sandbox_begin(s, st, id, pos, ent);
+    if (id >= SP_VEHICLE_WRAP) sandbox_begin(s, st, id, pos, ent);
     else begin_timed(s, st, id, p, ent);
 }
 
@@ -469,11 +573,37 @@ void draw_neon(PhoneShared *s, const uint8_t *car, uint32_t phase)
     }
 }
 
+// A small takeoff followed by a slow descent, without changing the game's
+// global gravity. Once the timer stops, normal acceleration resumes unaided.
+static __attribute__((noinline))
+void moon_pulse(uint64_t base, const uint64_t guid[2], bool launch)
+{
+    float v[3];
+    get_velocity(base, guid, v);
+    float z = scalar(launch ? 6 : -2);
+    if (v[2] < z) set_velocity(base, guid, v[0], v[1], z);
+}
+
+static bool road_effects(const StreamIpcBlock *st)
+{
+    return CHAOS_SLOT(st, SP_TRAFFIC_TURBO).deadline_us ||
+           CHAOS_SLOT(st, SP_CROWD_FRENZY).deadline_us ||
+           CHAOS_SLOT(st, SP_STORM_BURST).deadline_us;
+}
+
 static __attribute__((noinline))
 void traffic_power(PhoneShared *s, StreamIpcBlock *st, const float pos[3], const float fwd[3])
 {
     bool pull = st->powers[SP_BLACK_HOLE].deadline_us != 0;
     bool push = st->powers[SP_FORCEFIELD].deadline_us != 0;
+    PowerState *wave = &st->powers[SP_SHOCKWAVE];
+    uint32_t pulse = wave->applied ? wave->value : 0;
+    wave->applied = 0;
+    bool moon = st->powers[SP_MOON_GRAVITY].deadline_us != 0;
+    bool zero_g = st->powers[SP_NO_GRAVITY_NEARBY].deadline_us != 0;
+    bool road = !pulse && !pull && !push && !moon && !zero_g;
+    if (road && !road_effects(st)) return;
+    unsigned radius = pulse ? pulse >> 16 : 30;
     float ahead = scalar(pull ? 10 : 0);
     unsigned moved = 0;
     for (unsigned i = 0; i < st->veh_count && i < STREAM_IPC_MAX_VEHS && moved < 6; ++i) {
@@ -481,9 +611,34 @@ void traffic_power(PhoneShared *s, StreamIpcBlock *st, const float pos[3], const
         if (car->protected_vehicle || car->occupied_by_player || car->last_vehicle || car->passengers)
             continue;
         float dx = car->pos[0] - pos[0], dy = car->pos[1] - pos[1], dz = car->pos[2] - pos[2];
-        if (!(dx*dx + dy*dy + dz*dz < scalar(900)) || !empty_car(s, car)) continue;
+        float r2 = dx*dx + dy*dy + dz*dz;
+        if (!(r2 < scalar(radius * radius)) || (road && (!car->grounded || r2 < scalar(9))) ||
+            !eligible_car(s, car, road)) continue;
+        if (pulse) {
+            wave_hit(s->eboot_base, car->guid, car->pos, dx, dy, pulse & 0xffffu, false);
+            ++moved;
+            continue;
+        }
+        if (moon && !pull && !push && !zero_g) {
+            if (car->grounded)
+                entity_call(s->eboot_base, GTA6_NAT_ACTIVATE_PHYSICS, car->guid, 2, 0, 0);
+            moon_pulse(s->eboot_base, car->guid, car->grounded);
+            ++moved;
+            continue;
+        }
         float vx = 0, vy = 0, vz = scalar(3);
-        if (pull || push) {
+        if (road) {
+            const float *axis = (const float *)(car->ptr + GTA6_ENT_XFORM_OFF + 16);
+            const ChaosSlot *turbo = &CHAOS_SLOT(st, SP_TRAFFIC_TURBO);
+            bool panic = CHAOS_SLOT(st, SP_CROWD_FRENZY).deadline_us != 0;
+            bool gust = CHAOS_SLOT(st, SP_STORM_BURST).deadline_us != 0;
+            float speed = scalar(turbo->deadline_us ? turbo->active_value : panic ? 23 : 8);
+            int drift = (panic ? 9 : 0) + (gust ? 14 : 0);
+            float side = scalar(dx*axis[1] < dy*axis[0] ? -drift : drift);
+            vx = axis[0]*speed + axis[1]*side;
+            vy = axis[1]*speed - axis[0]*side;
+            vz = scalar(gust ? 6 : 0);
+        } else if (pull || push) {
             dx -= fwd[0] * ahead;
             dy -= fwd[1] * ahead;
             dz -= scalar(pull ? 4 : 0);
@@ -510,7 +665,14 @@ void run_power(PhoneShared *s, StreamIpcBlock *st, StreamPower id, const uint8_t
 {
     uint64_t base = s->eboot_base;
     PowerState *p = &st->powers[id];
-    if (id >= SP_SWAP_ANIMAL) {
+    if (id == SP_MOON_GRAVITY) {
+        if (on_foot && !in_water && !st->drop_until && !st->wp_active &&
+            (!p->applied || !(st->script_ticks & 3u))) {
+            bool air = native_bool_guid(base, GTA6_NAT_IS_ENT_IN_AIR, p->owner);
+            if (air || !p->applied) moon_pulse(base, p->owner, !air);
+            p->applied = 1;
+        }
+    } else if (id >= SP_VEHICLE_WRAP) {
         sandbox_step(s, st, id, pos, on_foot);
     } else if (id == SP_RANDOM_OUTFIT) {
         if (st->dog_state || st->dog_swapped)
@@ -575,6 +737,11 @@ static inline uint64_t legacy_deadline(uint64_t now, uint64_t ms)
     return finite_deadline(now, ms * UINT64_C(1000));
 }
 
+static inline uint32_t legacy_total_ms(uint64_t ms)
+{
+    return ms == UINT64_MAX ? 0 : ms > 300000 ? 300000 : (uint32_t)ms;
+}
+
 static inline void legacy_jump(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped,
                                uint64_t ms, bool instant)
 {
@@ -589,7 +756,11 @@ static inline void legacy_jump(PhoneShared *s, StreamIpcBlock *st, const uint8_t
     if (ms > 60000) ms = 60000;
     uint64_t cap = finite_deadline(now, UINT64_C(120000000));
     end = finite_deadline(end > now ? end : now, ms * UINT64_C(1000));
+    uint64_t prev = st->sjump_deadline_us;
     st->sjump_deadline_us = end < cap ? end : cap;
+    // A second jump extends the existing countdown, capped at 120 s left.
+    uint64_t added = st->sjump_deadline_us - (prev > now ? prev : now);
+    st->sjump_total_ms = (prev > now ? st->sjump_total_ms : 0) + (uint32_t)(added / 1000u);
     temporary_no_fall(s->eboot_base, st, ped, true);
 }
 
@@ -602,6 +773,7 @@ static inline void legacy_ragdoll(uint64_t base, StreamIpcBlock *st, const uint6
 static inline void legacy_rainbow(StreamIpcBlock *st, uint64_t ms)
 {
     st->rainbow_deadline_us = legacy_deadline(st->script_us, ms);
+    st->rainbow_total_ms = legacy_total_ms(ms);
     st->rainbow_next_us = ms ? st->script_us : 0;
 }
 
@@ -688,16 +860,20 @@ void banner_tick(StreamIpcBlock *st, bool clearing)
 static __attribute__((noinline))
 void clear_legacy(PhoneShared *s, StreamIpcBlock *st)
 {
-    uint64_t base = s->eboot_base, ret[4];
+    uint64_t base = s->eboot_base;
     uint8_t *old = resolve_guid(base, st->legacy_owner);
     if (live_entity(s, old, GTA6_HANDLE_TYPE_PED)) {
         if (st->no_ragdoll_on)
             entity_call(base, GTA6_NAT_SET_PED_CAN_RAGDOLL, st->legacy_owner, 3, 1, 0);
         temporary_no_fall(base, st, old, false);
     }
-    if (st->weather_pinned) native_call(base, GTA6_NAT_CLEAR_WEATHER, 0, 0, ret);
-    st->weather_pinned = 0;
-    st->weather_deadline_us = 0;
+    if (CHAOS_SLOT(st, SP_STORM_BURST).deadline_us) storm_end(s, st, true);
+    else if (st->weather_pinned) weather_release(base, st);
+    cave_arm_rumble_stop(s, 12u);
+    DESPAWN_CHECK(st).phase = DV_IDLE;
+    DESPAWN_RIDE(st).driven_handle = 0;
+    DESPAWN_SPOT(st).flags = 0;
+    DESPAWN_SPOT(st).model = 0;
     st->wp_active = 0;
     st->drop_until = st->drop_airborne = 0;
     st->no_ragdoll_on = st->sjump_nofall_on = 0;
@@ -708,7 +884,80 @@ void clear_legacy(PhoneShared *s, StreamIpcBlock *st)
     st->time_freeze_on = 0;
     banner_tick(st, true);
     st->motion_ttl = st->light_ttl = 0;
+    st->motion_count = st->light_count = 0;
+    st->powers[SP_SHOCKWAVE].applied = 0;
     st->scene_fx_kind = 0;
+}
+
+// Shared by the legacy boost and jump and by catapult. Never fall back
+// to GET_LAST_VEHICLE between a request and the script tick.
+static __attribute__((noinline))
+bool vehicle_impulse(PhoneShared *s, const uint64_t owner[2], float mag, bool upward)
+{
+    uint64_t base = s->eboot_base, args[3] = {owner[0], owner[1], 0}, guid[4];
+    if (!(owner[0] | owner[1])) return false;
+    native_call(base, GTA6_NAT_GET_VEH_PED_IS_IN, args, 3, guid);
+    const uint8_t *car = resolve_guid(base, guid);
+    if (!live_entity(s, car, GTA6_HANDLE_TYPE_VEHICLE)) return false;
+    entity_call(base, GTA6_NAT_ACTIVATE_PHYSICS, guid, 2, 0, 0);
+    if (upward) {
+        float v[3];
+        get_velocity(base, guid, v);
+        set_velocity(base, guid, v[0], v[1], mag);
+    } else {
+        const float *fwd = (const float *)(car + GTA6_ENT_XFORM_OFF + 16);
+        set_velocity(base, guid, fwd[0] * mag, fwd[1] * mag, fwd[2] * mag);
+    }
+    return true;
+}
+
+// These requests share the script's player-change and stop boundary with
+// legacy powers. A replacement publishes its new total only on acceptance.
+static __attribute__((noinline))
+void chaos_tick(PhoneShared *s, StreamIpcBlock *st, const float pos[3], bool on_foot, bool clearing)
+{
+    uint64_t base = s->eboot_base;
+    for (StreamPower id = SP_VEHICLE_CATAPULT; id < SP_COUNT; ++id) {
+        ChaosSlot *q = &CHAOS_SLOT(st, id);
+        uint32_t seq = __atomic_load_n(&q->seq, __ATOMIC_ACQUIRE);
+        bool pending = seq != q->ack;
+        if (!pending && !q->deadline_us) continue;
+        bool live = q->deadline_us != 0;
+        if (clearing) q->deadline_us = 0;
+        else if (pending) {
+            unsigned ms = q->duration_ms, value = q->value;
+            if (id == SP_VEHICLE_CATAPULT) {
+                if (!on_foot && !ms && value >= CATAPULT_MIN && value <= CATAPULT_MAX) {
+                    // sqrt(2gh), bounded to 44.3 m/s vertically at 100 m.
+                    float vz = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(power_float(0x419cf5c3) * scalar(value))));
+                    vehicle_impulse(s, st->legacy_owner, vz, true);
+                }
+            } else if (ms <= CHAOS_MAX_MS && (!ms || id != SP_TRAFFIC_TURBO ||
+                       (value >= TURBO_MIN && value <= TURBO_MAX))) {
+                q->total_ms = ms;
+                q->active_value = value;
+                q->deadline_us = ms ? st->script_us + ms * 1000u : 0;
+            }
+        }
+        if (q->deadline_us <= st->script_us) q->deadline_us = 0;
+        if (id == SP_STORM_BURST) {
+            if (!live && q->deadline_us) storm_begin(s, st);
+            if (live && !q->deadline_us) storm_end(s, st, clearing);
+            if (q->deadline_us) {
+                // Flash on entry and roughly once every two real seconds.
+                uint16_t beat = (uint16_t)(st->script_us / 2000000u);
+                if (pending || q->active_value != beat) {
+                    q->active_value = beat;
+                    float bolt[3] = {pos[0] + scalar((beat & 1) ? 12 : -12), pos[1], pos[2] + scalar(8)};
+                    lightning_flash(base, bolt);
+                }
+            }
+        } else if (id == SP_CROWD_FRENZY && q->deadline_us &&
+                   (st->legacy_owner[0] | st->legacy_owner[1])) {
+            entity_call(base, GTA6_NAT_EVERYONE_FLEES, st->legacy_owner, 2, 0, 0);
+        }
+        if (pending) __atomic_store_n(&q->ack, seq, __ATOMIC_RELEASE);
+    }
 }
 
 // Every slot has one daemon writer and one script-thread consumer. A stop
@@ -717,10 +966,11 @@ static __attribute__((noinline))
 void power_tick(PhoneShared *s, StreamIpcBlock *st, uint8_t *ped, const float pos[3],
                 bool on_foot, bool in_water, uint64_t model, bool clearing)
 {
+    chaos_tick(s, st, pos, on_foot, clearing);
     unsigned i = 0;
-    while (i < SP_COUNT && !st->powers[i].deadline_us && st->requests[i].seq == st->powers[i].ack)
+    while (i < SP_MAILBOX_COUNT && !st->powers[i].deadline_us && st->requests[i].seq == st->powers[i].ack)
         ++i;
-    if (i == SP_COUNT && st->garage.ack == st->garage.seq) return;
+    if (i == SP_MAILBOX_COUNT && st->garage.ack == st->garage.seq) return;
     uint64_t guid[4];
     cave_zero_u64(guid, 4);
     if (!clearing) {
@@ -729,7 +979,7 @@ void power_tick(PhoneShared *s, StreamIpcBlock *st, uint8_t *ped, const float po
         native_call(s->eboot_base, GTA6_NAT_GET_SCRIPT_PED, 0, 0, guid);
         if (resolve_guid(s->eboot_base, guid) != ped) clearing = true;
     }
-    for (StreamPower id = 0; id < SP_COUNT; ++id) {
+    for (StreamPower id = 0; id < SP_MAILBOX_COUNT; ++id) {
         PowerState *p = &st->powers[id];
         uint32_t seq = __atomic_load_n(&st->requests[id].seq, __ATOMIC_ACQUIRE);
         bool pending = seq != p->ack;

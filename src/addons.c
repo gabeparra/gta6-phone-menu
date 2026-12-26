@@ -1,6 +1,7 @@
 #include "addons.h"
 #include "gta6_offsets.h"
 #include <float.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,38 @@ void addons_init(AddonState *a)
     snprintf(a->phys.fat_tier, sizeof(a->phys.fat_tier), "stock");
     a->vip.fov_tp_pct = 100u;
     a->vip.freecam_speed = 5.0f;
+}
+
+size_t addons_status_json(const AddonState *a, char *out, size_t cap)
+{
+    int len = snprintf(out, cap,
+        "{\"flying_cars\":%s,\"flying_enabled\":%s,"
+        "\"flying_builtin\":%s,\"flying_in_vehicle\":%s,\"flying_on_wheels\":%s,"
+        "\"physique_builtin\":%s,\"physique_slots\":%" PRIu32 ","
+        "\"physique\":%s,\"physique_fat_tier\":\"%s\",\"physique_muscle_tier\":\"%s\","
+        "\"physique_modified\":%" PRIu32 ",\"vipatch\":%s,\"vipatch_owntog\":%s,"
+        "\"vipatch_mask\":\"0x%08" PRIx32 "\",\"vipatch_active_mask\":\"0x%08" PRIx32 "\","
+        "\"ps5_patches\":%s,\"ps5_patches_mask\":\"0x%03" PRIx32 "\","
+        "\"ps5_patches_vipatch_owned\":\"0x%03" PRIx32 "\",\"fps_counter\":%s}",
+        a->fly.detected ? "true" : "false",
+        a->fly.enabled ? "true" : "false",
+        a->fly.builtin ? "true" : "false",
+        a->fly.in_vehicle ? "true" : "false",
+        a->fly.on_wheels ? "true" : "false",
+        a->phys.builtin ? "true" : "false", a->phys.float_slots,
+        a->phys.detected ? "true" : "false",
+        a->phys.fat_tier,
+        a->phys.muscle_tier,
+        a->phys.modified_entries,
+        a->vip.detected ? "true" : "false",
+        a->vip.has_owntog ? "true" : "false",
+        a->vip.installed_mask,
+        a->vip.active_mask,
+        a->ps5p.detected ? "true" : "false",
+        a->ps5p.installed_mask,
+        a->ps5p.vipatch_owned,
+        a->ps5p.fps_counter_visible ? "true" : "false");
+    return len > 0 && (size_t)len < cap ? (size_t)len : 0;
 }
 
 bool addons_any_detected(const AddonState *a)

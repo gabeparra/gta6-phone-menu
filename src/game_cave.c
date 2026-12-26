@@ -283,7 +283,12 @@ int32_t PadReadStateHook(int32_t handle, Ps5PadData *data)
         return ret;
 
     uint32_t raw_buttons = data->buttons;
-    uint32_t blk = s->pad_block_mask;
+    uint8_t raw_lx = data->lx, raw_ly = data->ly;
+    uint32_t flight_mask = s->in_gameplay ? s->flight.pad_block_mask : 0u;
+    uint32_t blk = s->pad_block_mask | flight_mask;
+    if ((flight_mask & FLIGHT_PAD_MASK_LSTICK) && s->veh_valid &&
+        !(raw_buttons & (GAME_PAD_L1 | GAME_PAD_LEFT)))
+        data->lx = data->ly = 128u;
     uint32_t inj = s->pad_inject_mask;
     if (blk || inj)
         data->buttons = (raw_buttons & ~(blk & UINT32_C(0x7FFFFFFF))) | inj;
@@ -316,6 +321,12 @@ int32_t PadReadStateHook(int32_t handle, Ps5PadData *data)
         bool in_game = (*(const volatile uint32_t *)(base + GTA6_RVA_GAME_STATE_FLAGS) == GTA6_GAME_STATE_FREE_ROAM);
         if (in_game) {
             snapshot_entities(s);
+            if (s->veh_valid) {
+                const uint8_t *veh = (const uint8_t *)s->veh_ptr;
+                read_pos(s, veh, s->flight.veh_pos);
+                const float *xf = (const float *)(veh + GTA6_ENT_XFORM_OFF);
+                for (unsigned i = 0; i < 12; ++i) s->flight.veh_xform[i] = xf[i];
+            }
         } else {
             s->ped_ptr = 0u;
             s->ped_handle = 0u;
@@ -351,9 +362,11 @@ int32_t PadReadStateHook(int32_t handle, Ps5PadData *data)
             s->applied_seq = cseq;
         }
 
+        cave_service_rumble_stop(s, handle);
+
         s->pad.buttons = raw_buttons;
-        s->pad.lx = data->lx;
-        s->pad.ly = data->ly;
+        s->pad.lx = raw_lx;
+        s->pad.ly = raw_ly;
         *(uint32_t *)&s->pad.rx = *(const uint32_t *)&data->rx;
         s->pad.connected = data->connected;
         s->now_us = now_us;
@@ -719,6 +732,8 @@ void *spawn_ped_model(PhoneShared *s, StreamIpcBlock *st, const uint8_t *player_
 static bool live_entity(PhoneShared *s, const uint8_t *ent, uint32_t type);
 #include "cave_tags.h"
 #include "cave_hud.h"
+_Static_assert(GTA6_RVA_WEATHER_NEXT_IDX == GTA6_RVA_WEATHER_CUR_IDX + 4 &&
+               GTA6_RVA_WEATHER_BLEND == GTA6_RVA_WEATHER_CUR_IDX + 8, "weather blend span");
 #include "cave_weather.h"
 #include "cave_fall.h"
 #include "cave_alerts.h"
@@ -835,7 +850,7 @@ void finish_pending_guard(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped
 #include "cave_teleports.h"
 
 static __attribute__((noinline))
-void script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, const uint64_t cur_guid[2], bool safe)
+bool script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, const uint64_t cur_guid[2], bool safe)
 {
     uint64_t base = s->eboot_base;
     uint32_t op = st->cmd_op;
@@ -847,6 +862,7 @@ void script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, con
 
     if (op == STREAM_CMD_SET_WEATHER) {
         weather_set(base, st, (uint32_t)a0, a1);
+        if (!a0 || !a1) cave_arm_rumble_stop(s, 12u);
         ok = 1u;
     } else if (op >= STREAM_CMD_PREPARE_DOG && op <= STREAM_CMD_RELEASE_DOG) {
         ok = model_command(s, st, ped, cur_guid, safe);
@@ -877,7 +893,7 @@ void script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, con
             } else st->dbg[DBG_PAINT] |= 4u;
         }
     } else if (op == STREAM_CMD_DESPAWN_VEH) {
-        ok = despawn_vehicle(s, st, ped, cur_guid, a0);
+        return despawn_command(s, st, ped, cur_guid);
     } else if (op == STREAM_CMD_SUPER_JUMP) {
         legacy_jump(s, st, ped, a0, a1 != 0);
         ok = 1;
@@ -929,6 +945,7 @@ void script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, con
     } else if (op == STREAM_CMD_NO_RAGDOLL) {
         if (cur_guid[0] | cur_guid[1]) {
             st->no_ragdoll_deadline_us = legacy_deadline(st->script_us, a0);
+            st->no_ragdoll_total_ms = legacy_total_ms(a0);
             legacy_ragdoll(base, st, cur_guid, a0 != 0);
             ok = 1u;
         }
@@ -936,44 +953,7 @@ void script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, con
         legacy_rainbow(st, a0);
         ok = 1u;
     } else if (op == STREAM_CMD_VEH_IMPULSE) {
-        if (cur_guid[0] | cur_guid[1]) {
-            args[0] = cur_guid[0];
-            args[1] = cur_guid[1];
-            args[2] = 0u;
-            native_call(base, GTA6_NAT_GET_VEH_PED_IS_IN, args, 3u, ret);
-            if (ret[0] | ret[1]) {
-                uint64_t vguid[2];
-                vguid[0] = ret[0];
-                vguid[1] = ret[1];
-                uint8_t *vent = (uint8_t *)resolve_guid(base, vguid);
-                if (vent && vma_r(s, (uint64_t)(uintptr_t)vent, 0xA0u)) {
-                    float mag = *(const volatile float *)&st->power_f0;
-                    args[0] = vguid[0];
-                    args[1] = vguid[1];
-                    native_call(base, GTA6_NAT_ACTIVATE_PHYSICS, args, 2u, ret);
-                    args[2] = 0u;
-                    native_call(base, GTA6_NAT_GET_ENT_VELOCITY, args, 3u, ret);
-                    const float *vf = (const float *)ret;
-                    float vx = vf[0], vy = vf[1], vz = vf[2];
-                    if (a0 == 0u) {
-                        float fx = *(const float *)(vent + GTA6_ENT_XFORM_OFF + 0x10u);
-                        float fy = *(const float *)(vent + GTA6_ENT_XFORM_OFF + 0x14u);
-                        float fz = *(const float *)(vent + GTA6_ENT_XFORM_OFF + 0x18u);
-                        vx = fx * mag;
-                        vy = fy * mag;
-                        vz = fz * mag;
-                    } else {
-                        vz = mag;
-                    }
-                    args[0] = vguid[0];
-                    args[1] = vguid[1];
-                    args[2] = pack_f32_pair(vx, vy);
-                    args[3] = (uint64_t)f32_bits(vz);
-                    native_call(base, GTA6_NAT_SET_ENT_VELOCITY, args, 4u, ret);
-                    ok = 1u;
-                }
-            }
-        }
+        ok = vehicle_impulse(s, cur_guid, *(const volatile float *)&st->power_f0, a0 != 0);
     } else if (op == STREAM_CMD_LAUNCH_TRAFFIC) {
         if (ped) {
             float ppos[3];
@@ -1048,6 +1028,7 @@ void script_exec_cmd(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped, con
     }
 
     st->cmd_ok = ok;
+    return true;
 }
 
 static __attribute__((noinline))
@@ -1154,6 +1135,7 @@ void script_scan_vehicles(PhoneShared *s, StreamIpcBlock *st, const float ppos[3
 }
 
 #include "cave_props.h"
+#include "cave_flight.h"
 
 static __attribute__((noinline)) void script_tick(PhoneShared *s)
 {
@@ -1176,6 +1158,9 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
         return;
 
     uint64_t base = s->eboot_base;
+    // Timers, including pause/owner-loss cleanup, belong to the same
+    // snapshot as the player. Both exits publish only after the last write.
+    __atomic_add_fetch(&st->snap_seq, 1u, __ATOMIC_ACQ_REL);
     uint32_t ticks = st->script_ticks + 1u;
     st->script_ticks = ticks;
     uint32_t stop = __atomic_load_n(&st->clear_seq, __ATOMIC_ACQUIRE);
@@ -1183,7 +1168,9 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
     st->script_us = s->fn_get_process_time ? ((GetProcessTimeFn)s->fn_get_process_time)()
                                            : st->script_us + 16667u;
 
+    uint32_t had_pin = st->weather_pinned;
     weather_tick(base, st);
+    if (had_pin && !st->weather_pinned) cave_arm_rumble_stop(s, 12u);
     if (clearing) st->toast_ack = st->toast_seq;
     if (clearing) {
         stop_power(s, st, SP_PED_GOD_MODE);
@@ -1195,7 +1182,9 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
     }
     bool in_game = (*(const volatile uint32_t *)(base + GTA6_RVA_GAME_STATE_FLAGS) == GTA6_GAME_STATE_FREE_ROAM);
     uint8_t *ped = in_game ? *(uint8_t *volatile *)(base + GTA6_RVA_LOCAL_PLAYER_PED) : 0;
-    if (!in_game || !ped || !vma_r(s, (uint64_t)(uintptr_t)ped, 0xA0u)) {
+    if (ped && !vma_r(s, (uint64_t)(uintptr_t)ped, 0xA0u)) ped = 0;
+    flight_apply(s, clearing ? 0 : ped, s->fn_get_process_time ? st->script_us : s->now_us);
+    if (!ped) {
         alert_tick(s, &st->alert, true);
         teleport_tick(s, st, 0, 0, false);
         bool drained = prop_tick(s, st, 0, 0, false, true);
@@ -1211,15 +1200,12 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
         } else {
             banner_tick(st, true);
         }
-        st->snap_seq = st->snap_seq + 1u;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
         st->in_gameplay = 0u;
         st->wp_map_active = 0;
         st->wp_map_x = st->wp_map_y = 0;
         st->player_ped_ptr = 0u;
         st->veh_count = 0u;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        st->snap_seq = st->snap_seq + 1u;
+        __atomic_add_fetch(&st->snap_seq, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&s->script_busy, 0u, __ATOMIC_RELEASE);
         return;
     }
@@ -1255,14 +1241,8 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
             on_foot = 0u;
     }
 
-    uint64_t last_veh_ptr = 0u;
     native_call(base, GTA6_NAT_GET_LAST_VEHICLE, 0, 0u, ret);
-    if (ret[0] | ret[1]) {
-        uint64_t lv[2];
-        lv[0] = ret[0];
-        lv[1] = ret[1];
-        last_veh_ptr = (uint64_t)(uintptr_t)resolve_guid(base, lv);
-    }
+    st->last_veh_ptr = (uint64_t)(uintptr_t)resolve_guid(base, ret);
 
     float ppos[3];
     read_pos(s, ped, ppos);
@@ -1272,7 +1252,7 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
         clearing = true;
     }
     if (clearing) {
-        if (same_owner(pguid, st->legacy_owner)) waypoint_tick(s, st, ped, true);
+        if (same_owner(pguid, st->legacy_owner)) cancel_travel(s, st, ped, on_foot != 0);
         tag_clear(st, 0, 0);
         clear_legacy(s, st);
     }
@@ -1309,18 +1289,19 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
 
     if (!clearing && st->guard_pending)
         finish_pending_guard(s, st, ped, pguid);
+    if (!clearing) despawn_watch(s, st, pguid);
 
     // 2. Execute one-shot script command if queued.
     uint32_t cseq = st->cmd_seq;
     if (cseq != st->cmd_ack) {
         st->player_model = cur_model;
+        bool finished = true;
         if (!clearing || st->cmd_op == STREAM_CMD_RESTORE_ORIG ||
             st->cmd_op == STREAM_CMD_RELEASE_DOG || st->cmd_op == STREAM_CMD_DESPAWN_GUARDS ||
-            (st->cmd_op == STREAM_CMD_SET_WEATHER && !st->cmd_arg1))
-            script_exec_cmd(s, st, ped, pguid, on_foot && !in_water);
+            (st->cmd_op == STREAM_CMD_SET_WEATHER && !st->cmd_arg0 && !st->cmd_arg1))
+            finished = script_exec_cmd(s, st, ped, pguid, on_foot && !in_water);
         else st->cmd_ok = 0;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        st->cmd_ack = cseq;
+        if (finished) __atomic_store_n(&st->cmd_ack, cseq, __ATOMIC_RELEASE);
     }
 
     if (!clearing) {
@@ -1357,13 +1338,8 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
                 continue;
             if (!resolve_guid(base, m->guid))
                 continue;
-            uint64_t margs[4];
-            margs[0] = m->guid[0];
-            margs[1] = m->guid[1];
-            native_call(base, GTA6_NAT_ACTIVATE_PHYSICS, margs, 2u, ret);
-            margs[2] = pack_f32_pair(m->vx, m->vy);
-            margs[3] = (uint64_t)f32_bits(m->vz);
-            native_call(base, GTA6_NAT_SET_ENT_VELOCITY, margs, 4u, ret);
+            entity_call(base, GTA6_NAT_ACTIVATE_PHYSICS, m->guid, 2, 0, 0);
+            set_velocity(base, m->guid, m->vx, m->vy, m->vz);
         }
     }
 
@@ -1412,8 +1388,6 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
 
     // 5. Publish consistent player + nearby vehicle snapshot via seqlock.
     uint32_t orig_alive = (resolve_guid(base, st->orig_guid) != 0) ? 1u : 0u;
-    st->snap_seq = st->snap_seq + 1u;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
     st->in_gameplay = 1u;
     st->player_ped_ptr = (uint64_t)(uintptr_t)ped;
     st->player_guid[0] = pguid[0];
@@ -1427,22 +1401,22 @@ static __attribute__((noinline)) void script_tick(PhoneShared *s)
     st->player_fwd[0] = *(const float *)(ped + GTA6_ENT_XFORM_OFF + 0x10u);
     st->player_fwd[1] = *(const float *)(ped + GTA6_ENT_XFORM_OFF + 0x14u);
     st->player_fwd[2] = *(const float *)(ped + GTA6_ENT_XFORM_OFF + 0x18u);
-    st->last_veh_ptr = last_veh_ptr;
     st->orig_alive = orig_alive;
     publish_map_waypoint(s, st);
 
     bool gravity = st->powers[SP_FORCEFIELD].deadline_us || st->powers[SP_BLACK_HOLE].deadline_us ||
-                   st->powers[SP_NO_GRAVITY_NEARBY].deadline_us;
-    if ((gravity && (ticks & 3u) == 0u) ||
+                   st->powers[SP_NO_GRAVITY_NEARBY].deadline_us || st->powers[SP_MOON_GRAVITY].deadline_us;
+    bool wave = st->powers[SP_SHOCKWAVE].applied != 0;
+    bool surge = road_effects(st) && ticks % 24u == 0;
+    if (wave || surge || (gravity && (ticks & 3u) == 0u) ||
         (st->want_scan != 0u && (st->motion_ttl > 0u || (ticks & 3u) == 0u))) {
-        script_scan_vehicles(s, st, ppos, s->veh_valid ? s->veh_ptr : 0u, last_veh_ptr);
-        if (gravity) traffic_power(s, st, ppos, st->player_fwd);
+        script_scan_vehicles(s, st, ppos, s->veh_valid ? s->veh_ptr : 0u, st->last_veh_ptr);
+        if (gravity || wave || surge) traffic_power(s, st, ppos, st->player_fwd);
     } else if (!gravity && st->want_scan == 0u) {
         st->veh_count = 0u;
     }
 
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    st->snap_seq = st->snap_seq + 1u;
+    __atomic_add_fetch(&st->snap_seq, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->script_busy, 0u, __ATOMIC_RELEASE);
 }
 

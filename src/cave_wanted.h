@@ -161,6 +161,7 @@ uint32_t wanted_command(PhoneShared *s, StreamIpcBlock *st, const uint8_t *ped,
         } else {
             bool was_active = legacy_active(&st->never_wanted_deadline_us, st->script_us);
             st->never_wanted_deadline_us = legacy_deadline(st->script_us, a1);
+            st->never_wanted_total_ms = legacy_total_ms(a1);
             refresh_never_wanted(s, st, ped, cur_guid, !was_active);
         }
         return 1u;

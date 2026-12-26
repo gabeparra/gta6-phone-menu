@@ -1551,16 +1551,21 @@ static void test_settings_opt_in_toggles_and_unlock_validator(void)
             if (stream_power_specs[id].group != g) continue;
             verify_page_ui(&app, &in, stream_power_specs[id].label);
             if (id == SP_CAR_TRICK) (void)press_btn(&app, &in, GAME_PAD_LEFT);
-            if (id == SP_SLOW_MOTION || id == SP_RAINING_ANIMALS || id == SP_SWAP_ANIMAL ||
+            if (id == SP_VEHICLE_CATAPULT || id == SP_TRAFFIC_TURBO ||
+                id == SP_SLOW_MOTION || id == SP_RAINING_ANIMALS || id == SP_SWAP_ANIMAL ||
                 id == SP_VEHICLE_WRAP || id == SP_VEHICLE_STANCE || id == SP_TOP_SPEED_BOOST || id == SP_SCREEN_GRADING)
                 (void)press_btn(&app, &in, GAME_PAD_RIGHT);
             PhoneAppOutput o = press_btn(&app, &in, GAME_PAD_CROSS);
             EXPECT((o.actions & PHONE_ACT_POWER_CMD) && o.power_cmd == POWER_CMD_STREAM &&
                    o.power_id == id, "action %s", stream_power_specs[id].id);
             if (id == SP_SWAP_ANIMAL) EXPECT(o.power_val == ANIMAL_CAT, "choose cat");
+            if (id >= SP_SHOCKWAVE && id <= SP_VEHICLE_SPINOUT)
+                EXPECT(valid_chaos_value(id, (uint32_t)o.power_val), "bounded phone impulse");
             if (id == SP_VEHICLE_STANCE) EXPECT(o.power_val == STANCE_HIGH, "choose high stance");
             if (id == SP_VEHICLE_WRAP) EXPECT(o.power_val == WRAP_GOLD, "choose gold");
             if (id == SP_TOP_SPEED_BOOST) EXPECT(o.power_val == 30, "choose speed");
+            if (id == SP_VEHICLE_CATAPULT) EXPECT(o.power_val == 60, "choose catapult height");
+            if (id == SP_TRAFFIC_TURBO) EXPECT(o.power_val == 45, "choose traffic speed");
             if (id == SP_SCREEN_GRADING) EXPECT(o.power_val == GRADE_FILM, "choose film");
             if (id == SP_SPAWN_GARAGE_CAR) EXPECT(o.power_val == 10, "shared slot");
             if (id == SP_CAR_TRICK) EXPECT(o.power_val == TRICK_WHEELIE, "choose trick");
@@ -1780,6 +1785,21 @@ static void test_stream_controls(void)
     expect_row(slots, 0, "Streamer Mode", shown, false);
     EXPECT(slots[10].num[0] + slots[10].num[2] <= slots[15].num[0], "room for PIN beside label");
     verify_page_ui(&app, &in, "Stream Effects (paired)");
+    PhoneApp panic = app;
+    PhoneAppInput paired = in;
+    paired.stream.supported = FX_TIMED_MASK;
+    paired.powers.available = true;
+    paired.powers.active_count = 12;
+    paired.busy_vehicle_id = 1;
+    (void)phone_app_step(&panic, &paired);
+    for (int i = 0; i < 3; ++i) (void)press_btn(&panic, &paired, GAME_PAD_DOWN);
+    CaveUiSlot panic_slots[CAVE_UI_MAX_SLOTS];
+    phone_app_build_ui(&panic, &paired, NULL, NULL, NULL, NULL, panic_slots);
+    expect_row(panic_slots, 0, "Streamer Mode", shown, false);
+    expect_row(panic_slots, 3, "All Clear", "12 active", false);
+    PhoneAppOutput stop = press_btn(&panic, &paired, GAME_PAD_CROSS);
+    EXPECT(stop.actions == PHONE_ACT_STREAM_RUN && stop.stream_id == FX_CLEAR,
+           "panic remains available while a vehicle is queued");
     EXPECT(strstr(slots[29].html, "Plane only"), "stream switch does not promise timed effects");
     // Reproduce closing the phone with a direction still held and only the plane available.
     PhoneApp closing = app;

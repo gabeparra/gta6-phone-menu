@@ -175,16 +175,7 @@ void gun_step(PhoneShared *s, StreamIpcBlock *st, StreamPower id, const float po
     float d = dx*dx + dy*dy + dz*dz;
     if (!(d > scalar(9) && d <= scalar(10000))) return;
     if (id == SP_LIGHTNING_GUN) {
-        uint64_t args[7], ret[4];
-        args[0] = hit.point[0];
-        args[1] = f32_bits(point[2] + scalar(2));
-        args[2] = 150;
-        args[3] = 200;
-        args[4] = 255;
-        args[5] = 0x41400000;
-        args[6] = 0x41400000;
-        native_call(base, GTA6_NAT_DRAW_LIGHT, args, 7, ret);
-        burst_fx(base, point, 0x15, 0, 1, 0);
+        lightning_flash(base, point);
     } else if (id == SP_TELEPORT_GUN && !(hit.guid[0] | hit.guid[1]) &&
                landing_clear(base, owner, point)) {
         uint64_t args[8], ret[4];

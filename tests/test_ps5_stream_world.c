@@ -1,6 +1,7 @@
 #include "ps5_stream_world.h"
 #include "ps5_injector.h"
 #include "stream_trigger.h"
+#include "http_server.h"
 #include "gta6_offsets.h"
 #include "stream_effects.h"
 #include <math.h>
@@ -33,7 +34,7 @@ typedef struct {
     int32_t current, next;
     bool persist, fail_lookup, fail_read, fail_water, cmd_staged, banner_staged;
     uint32_t model_idx;
-    unsigned water_writes, ipc_reads, odd_reads, scans, batches;
+    unsigned water_writes, ipc_reads, odd_reads, scans, batches, changed_reads, seq_reads, retry_pauses;
     size_t reject_offset;
     StreamIpcBlock ipc;
 } Fake;
@@ -80,12 +81,25 @@ static bool write_mem(void *ctx, uint64_t va, const void *src, size_t len)
     return true;
 }
 
+static bool read_snap_seq(void *ctx, uint32_t *seq)
+{
+    Fake *m = ctx;
+    ++m->seq_reads;
+    *seq = m->ipc.snap_seq;
+    return !m->fail_read;
+}
+
 static bool read_ipc(void *ctx, StreamIpcBlock *out)
 {
     Fake *m = ctx;
     ++m->ipc_reads;
     if (m->fail_read) return false;
     *out = m->ipc;
+    if (m->changed_reads) {
+        --m->changed_reads;
+        m->ipc.snap_seq += 2; // an entire write during the bulk read
+        out->script_us = UINT64_MAX;
+    }
     if (m->odd_reads) {
         --m->odd_reads;
         out->snap_seq |= 1u;
@@ -135,6 +149,10 @@ static bool write_ipc(void *ctx, size_t offset, const void *src, size_t len)
         CHECK(len == sizeof(uint32_t));
     } else if (offset == IPC(clear_seq) || offset == IPC(keep_flags)) {
         CHECK(len == sizeof(uint32_t));
+    } else if (offset >= IPC(powers[SP_SUICIDE]) && offset < IPC(powers[SP_FLIP_VEHICLE + 1])) {
+        size_t part = (offset - IPC(powers)) % sizeof(PowerState);
+        CHECK((part == offsetof(PowerState, chaos) && len == offsetof(ChaosSlot, seq)) ||
+              (part == offsetof(PowerState, chaos.seq) && len == sizeof(uint32_t)));
     } else if (offset >= IPC(requests) && offset < IPC(powers)) {
         size_t part = (offset - IPC(requests)) % sizeof(PowerRequest);
         CHECK((!part && len == offsetof(PowerRequest, seq)) ||
@@ -153,6 +171,12 @@ static bool lookup(void *ctx, uint64_t hash, uint32_t *index)
     CHECK(hash == GTA6_DOG_MODEL_HASH || hash == GTA6_MODEL_CAT || hash == ORIGINAL);
     *index = m->model_idx;
     return !m->fail_lookup;
+}
+
+static void retry_pause(void *ctx)
+{
+    Fake *m = ctx;
+    ++m->retry_pauses;
 }
 
 static void queued(uint32_t op, uint64_t arg0, uint64_t arg1)
@@ -243,7 +267,8 @@ static void fresh(bool hook)
     memcpy(f.transform + 0x3c, sectors, sizeof(sectors));
     const Ps5StreamOps ops = {
         .ctx = &f, .eboot_base = BASE, .read_mem = read_mem, .write_mem = write_mem,
-        .read_ipc = read_ipc, .write_ipc_range = write_ipc, .lookup_model = lookup
+        .read_snap_seq = read_snap_seq, .read_ipc = read_ipc, .write_ipc_range = write_ipc,
+        .lookup_model = lookup, .retry_pause = retry_pause
     };
     ps5_stream_world_init(&w, &ops, hook);
     s = (StreamEffects){0};
@@ -285,7 +310,7 @@ static void snapshots(void)
     f.odd_reads = 2;
     f.ipc.veh_count = UINT32_MAX;
     f.ipc.vehs[0].id = 1234;
-    CHECK(w.host.player(&w, &p) && f.ipc_reads == 3);
+    CHECK(w.host.player(&w, &p) && f.ipc_reads == 3 && f.retry_pauses == 2);
     uint64_t actor = p.actor;
     CHECK(actor && actor == w.session_actor && actor != PED && p.on_foot && p.dry);
     CHECK(p.position.z == 5 && p.forward.x == 1);
@@ -325,8 +350,17 @@ static void snapshots(void)
     CHECK(!w.host.player(&w, &p));
     f.ipc = valid;
     f.ipc.snap_seq = 3;
-    unsigned before = f.ipc_reads;
-    CHECK(!w.host.player(&w, &p) && f.ipc_reads - before == 4);
+    unsigned before = f.seq_reads;
+    CHECK(!w.host.player(&w, &p) && f.seq_reads - before == 4);
+    f.ipc = valid;
+    before = f.ipc_reads;
+    f.changed_reads = 2;
+    CHECK(ps5_stream_refresh(&w) && f.ipc_reads - before == 3 && w.snap.script_us == valid.script_us);
+    f.changed_reads = 4;
+    CHECK(!ps5_stream_refresh(&w) && !w.snap_valid);
+    char status[256] = "{\"ok\":true";
+    CHECK(stream_finish_status(&s, NULL, 0, status, sizeof(status), (int)strlen(status)));
+    CHECK(strstr(status, "\"active_effects\":[],\"active_effects_stale\":true}"));
     f.ipc = valid;
     ps5_stream_world_sync(&w, false, false);
     CHECK(!w.host.player(&w, &p) && !w.host.avatar(&w, actor, &av));
@@ -380,6 +414,51 @@ static void hurricane(void)
     tick(15520);
     CHECK(!f.persist && !f.ipc.weather_pinned && s.phase == FX_IDLE && !s.active);
     CHECK(w.host.weather(&w, &cur, &next) && cur == 1 && next == 1);
+
+    // A transient seqlock collision during an active Hurricane (matching live
+    // PS5 0.23.1 contention) must not abort the 22 s timer early; sustained
+    // contention or a real gameplay exit must still end the scene cleanly.
+    CHECK(stream_run_timed(&s, FX_HURRICANE, 20000, 22000, NULL, NULL));
+    script_tick();
+    tick(20020);
+    CHECK(s.phase == FX_RUNNING && s.seconds == 22 && f.ipc.weather_pinned);
+    f.changed_reads = 4; // all 4 snapshot attempts collide on one daemon tick
+    tick(22400);
+    CHECK(s.active == FX_HURRICANE && s.phase == FX_RUNNING && s.seconds == 20 && f.ipc.weather_pinned);
+    // An odd snap_seq for a single tick must also survive without cancelling.
+    f.ipc.snap_seq |= 1u;
+    tick(22420);
+    CHECK(s.active == FX_HURRICANE && s.phase == FX_RUNNING && f.ipc.weather_pinned);
+    // Recovering on the next tick resets the miss streak so the full timer runs.
+    f.ipc.snap_seq &= ~1u;
+    tick(22440);
+    CHECK(s.active == FX_HURRICANE && s.phase == FX_RUNNING && f.ipc.weather_pinned);
+    // Direct refresh still reports contention honestly (for active_effects_stale).
+    f.changed_reads = 4;
+    CHECK(!ps5_stream_refresh(&w) && !w.snap_valid);
+    // Sustained contention past the grace window must eventually restore.
+    f.ipc.snap_seq |= 1u;
+    for (unsigned k = 0; k < 10; ++k) tick(22500 + k * 20u);
+    CHECK(s.phase == FX_RESTORING);
+    f.ipc.snap_seq &= ~1u;
+    tick(23200);
+    script_tick();
+    tick(23700);
+    CHECK(!s.active && !f.ipc.weather_pinned);
+
+    // A real gameplay exit (in_gameplay == 0) must still abort on the first tick.
+    CHECK(stream_run_timed(&s, FX_HURRICANE, 30000, 22000, NULL, NULL));
+    script_tick();
+    tick(30020);
+    CHECK(s.phase == FX_RUNNING && s.seconds == 22);
+    f.ipc.in_gameplay = 0;
+    tick(30100);
+    CHECK(s.phase == FX_RESTORING);
+    f.ipc.in_gameplay = 1;
+    tick(30600);
+    script_tick();
+    tick(31100);
+    CHECK(!s.active && !f.ipc.weather_pinned);
 }
 
 static void flood(bool hook)
@@ -980,10 +1059,46 @@ static void creator_actions_and_trigger(void)
     queued(STREAM_CMD_SET_WEATHER, GTA6_WEATHER_SUNNY_HASH, 0u);
     f.ipc.cmd_ack = f.ipc.cmd_seq;
 
-    // Despawn is re-enabled with the fixed RVA and cave-side safety guards.
+    // Untagged spawn takes precedence. Neither a failed attempt nor a new
+    // request before acknowledgement may redirect a delete to a different car.
+    CHECK(!ps5_stream_world_despawn_vehicle(&w, 0u));
+    f.ipc.last_veh_ptr = 0x20000;
+    f.ipc.script_us = UINT64_C(0x100023456);
+    ps5_stream_track_spawn(&w, 0x30000, 45);
     CHECK(ps5_stream_world_despawn_vehicle(&w, 0u));
-    queued(STREAM_CMD_DESPAWN_VEH, 0u, 0u);
+    queued(STREAM_CMD_DESPAWN_VEH, 0x30000, (UINT64_C(0x23456) << 32) | 45);
+    f.ipc.dbg[DBG_DESPAWN] = 0x60000;
+    f.ipc.cmd_ok = 0;
+    CHECK(ps5_stream_refresh(&w) && w.spawn_handle == 45 && w.spawn_ptr == 0x30000);
+    CHECK(!ps5_stream_world_despawn_vehicle(&w, 0u));
+    CHECK(!ps5_stream_world_set_weather_hash(&w, SUNNY, 3000));
     f.ipc.cmd_ack = f.ipc.cmd_seq;
+    // 0.23 returned ok=1 and 0x60000 on dispatch without verifying deletion.
+    f.ipc.cmd_ok = 1;
+    CHECK(ps5_stream_refresh(&w) && w.spawn_handle == 45 && w.spawn_ptr == 0x30000);
+    f.ipc.cmd_ok = 0;
+    CHECK(ps5_stream_world_despawn_vehicle(&w, 0u));
+    queued(STREAM_CMD_DESPAWN_VEH, 0x30000, (UINT64_C(0x23456) << 32) | 45);
+    f.ipc.cmd_ack = f.ipc.cmd_seq;
+    f.ipc.cmd_ok = 1;
+    f.ipc.dbg[DBG_DESPAWN] = 0xe0000;
+    DespawnCheck *check = &DESPAWN_CHECK(&f.ipc);
+    *check = (DespawnCheck){.ptr = 0x30000, .handle = 45, .phase = DV_WATCH,
+                            .until_us = f.ipc.script_us + 45000000};
+    CHECK(!ps5_stream_world_despawn_vehicle(&w, 0u));
+    CHECK(!w.spawn_handle && !w.spawn_ptr && w.spawn_known);
+    // Reappearance at 29 s only becomes retriable after a positive script
+    // match and a failed/blocked cleanup. Never fall back to 0x20000.
+    f.ipc.script_us += 29000000;
+    check->phase = DV_LATE;
+    CHECK(!ps5_stream_world_despawn_vehicle(&w, 0u));
+    check->phase = DV_RETURNED;
+    CHECK(ps5_stream_world_despawn_vehicle(&w, 0u));
+    queued(STREAM_CMD_DESPAWN_VEH, 0x30000, (f.ipc.script_us << 32) | 45);
+    f.ipc.cmd_ack = f.ipc.cmd_seq;
+    f.ipc.script_us = check->until_us;
+    CHECK(!ps5_stream_world_despawn_vehicle(&w, 0u));
+    check->phase = DV_IDLE;
 
     CHECK(ps5_stream_world_hud_toast(&w, "BelotoViewer\nRandom Car Color\x07", 25.0f));
     CHECK(f.ipc.toast_seq == 1 && !f.ipc.toast_ack && f.ipc.cmd_op == STREAM_CMD_DESPAWN_VEH);
@@ -1037,7 +1152,7 @@ static void creator_actions_and_trigger(void)
     queued(STREAM_CMD_DESPAWN_GUARDS, 0u, 0u);
     f.ipc.cmd_ack = f.ipc.cmd_seq;
 
-    // Script-thread powers IPC checks (wanted, time, no-ragdoll, rainbow, boost/hop, launch, skydive, waypoint)
+    // Leonida-ported powers IPC checks (wanted, time, no-ragdoll, rainbow, boost/hop, launch, skydive, waypoint)
     CHECK(ps5_stream_world_set_wanted(&w, 5));
     queued(STREAM_CMD_SET_WANTED, 5u, 0u);
     f.ipc.cmd_ack = f.ipc.cmd_seq;
@@ -1225,7 +1340,7 @@ static void creator_actions_and_trigger(void)
         "{\"action\":\"despawn_bodyguards\",\"phase\":\"end\"}", out, sizeof(out));
     CHECK(n > 0u && tm.despawn_guards == 1);
 
-    // Script-thread powers via POST /trigger + extended capability catalog
+    // Leonida-ported powers via POST /trigger + extended capability catalog
     CHECK(stream_trigger_dispatch(&s, &tops, 4900, trig_plane_ok, &planes,
                                   "{\"action\":\"wanted\",\"params\":{\"stars\":5}}", out, sizeof(out)) > 0u);
     CHECK(tm.wanted_stars == 5);
@@ -1340,6 +1455,10 @@ static void sandbox_scenes(void)
         script_tick();
         tick(5200);
         CHECK(s.phase == FX_RUNNING && s.seconds == (borrow ? 15u : 12u));
+        char status[512] = "{\"attached\":true";
+        CHECK(stream_finish_status(&s, &f.ipc, 5201, status, sizeof(status), (int)strlen(status)));
+        CHECK(strstr(status, borrow ? "\"id\":\"possess_nearest\"" : "\"id\":\"swap_animal\""));
+        CHECK(!strstr(status, "\"id\":\"dog\"") && stream_active_count(&s, &f.ipc, 5201) == 1);
         CHECK(!ps5_stream_avatar(&w, &s, borrow ? SP_SWAP_ANIMAL : SP_POSSESS_NEAREST, 0, 0, 5201));
         CHECK(ps5_stream_avatar(&w, &s, borrow ? SP_POSSESS_NEAREST : SP_RESTORE_PROTAGONIST, 0, 0, 5202));
         queued(STREAM_CMD_RESTORE_ORIG, GTA6_STORY_MODEL_A, 0);
@@ -1394,6 +1513,150 @@ static void sandbox_requests(void)
     CHECK(!ps5_stream_garage(&w, GARAGE_APPLY, PED, 2, car, 0));
 }
 
+static void deck_timers(void)
+{
+    fresh(true);
+    cars();
+    CHECK(stream_set_remote(&s, true, 0));
+    CHECK(dispatch("{\"action\":\"vortex\",\"durationMs\":60000}"));
+    tick(5100);
+    CHECK(w.motion_count && f.ipc.scene_fx_kind == 2);
+    StreamIpcBlock *b = &f.ipc;
+    // An intentionally impossible maximum: every timed mailbox, including
+    // mutually exclusive cameras and guns, plus a scene and legacy effects.
+    unsigned total = 1;
+    b->script_us = UINT64_C(8750000000);
+    for (unsigned i = 0; i < SP_MAILBOX_COUNT; ++i) {
+        b->requests[i].duration_ms = i == SP_MOON_GRAVITY ? 60000 : 120000;
+        b->powers[i].deadline_us = b->script_us + 34567001;
+        if (stream_power_specs[i].duration_ms) ++total;
+    }
+    for (StreamPower id = SP_TRAFFIC_TURBO; id < SP_COUNT; ++id) {
+        ChaosSlot *q = &CHAOS_SLOT(b, id);
+        q->total_ms = 60000;
+        q->deadline_us = b->script_us + 45000000;
+        ++total;
+    }
+    b->sjump_deadline_us = b->script_us + 1234000;
+    b->sjump_total_ms = 34567;
+    b->never_wanted_deadline_us = b->script_us + 100;
+    b->never_wanted_total_ms = 2000;
+    b->rainbow_deadline_us = b->no_ragdoll_deadline_us = b->script_us + 25000000;
+    b->rainbow_total_ms = b->no_ragdoll_total_ms = 50000;
+    b->weather_pinned = 1;
+    b->weather_deadline_us = b->script_us + 200000001;
+    b->weather_total_ms = 300000;
+    b->drop_started = b->script_us;
+    b->drop_until = b->script_us + 60000000;
+    total += 6;
+    CHECK(stream_active_count(&s, b, 5500) == total);
+    char status[HTTP_BODY_MAX];
+    int prefix = snprintf(status, sizeof(status), "{\"legacy\":\"%02048d\"", 1);
+    size_t n = stream_finish_status(&s, b, 5500, status, sizeof(status), prefix);
+    CHECK(n > 4096 && n < sizeof(status) && strlen(status) == n && !strcmp(status + n - 3, "]}\n"));
+    printf("GET /status: %u timers, %zu bytes including %d-byte prefix (limit %zu)\n",
+           total, n, prefix, sizeof(status));
+    for (unsigned i = 0; i < SP_MAILBOX_COUNT; ++i) {
+        const StreamPowerSpec *p = &stream_power_specs[i];
+        char key[96];
+        snprintf(key, sizeof(key), "\"id\":\"%s\"", p->id);
+        CHECK((strstr(status, key) != NULL) == (p->duration_ms != 0));
+    }
+    CHECK(strstr(status, "\"remaining_ms\":34568,\"total_ms\":120000"));
+    CHECK(strstr(status, "\"remaining_ms\":45000,\"total_ms\":60000"));
+    CHECK(!strstr(status, "active_effects_stale") && !strstr(status, "vehicle_catapult"));
+    CHECK(strstr(status, "\"remaining_ms\":1234,\"total_ms\":34567"));
+    CHECK(strstr(status, "\"remaining_ms\":1,\"total_ms\":2000"));
+    CHECK(strstr(status, "\"remaining_ms\":200001,\"total_ms\":300000"));
+    CHECK(strstr(status, "\"id\":\"rainbow_car\"") && strstr(status, "\"id\":\"no_ragdoll\""));
+    CHECK(strstr(status, "\"id\":\"skydive\"") && strstr(status, "\"id\":\"weather\""));
+    CHECK(!strstr(status, "\"pin\"") && !strstr(status, "debug_pin") && !strstr(status, "\"donor\""));
+    CHECK(stream_finish_status(&s, b, 5500, status, n + 1, prefix) == n);
+    CHECK(!stream_finish_status(&s, b, 5500, status, n, prefix));
+    CHECK(!stream_finish_status(&s, b, 5500, status, prefix + 60, prefix));
+    CHECK(!stream_finish_status(&s, b, 5500, status, prefix, prefix));
+    CHECK(!stream_finish_status(&s, b, 5500, status, sizeof(status), -1));
+    b->never_wanted_deadline_us = b->rainbow_deadline_us = UINT64_MAX;
+    b->no_ragdoll_deadline_us = b->script_us;
+    b->drop_airborne = 2;
+    CHECK(stream_active_count(&s, b, 5500) == total - 4);
+    // Stop must invalidate an unpublished light frame and motion retry as
+    // well as the active scene, even before the script acknowledges Stop.
+    w.host.light(&w, (ScenePoint){1,2,3}, 0xff832cu, 1);
+    w.motions_dirty = true;
+    CHECK(dispatch("{\"action\":\"clear_all\"}"));
+    CHECK(!s.active && b->clear_seq != b->clear_ack && !stream_active_count(&s, b, 5500));
+    CHECK(!w.motion_count && !w.light_count && !w.staged_scene_fx && !w.motions_dirty && !w.lights_dirty);
+    CHECK(!dispatch("{\"action\":\"moon_gravity\"}"));
+    CHECK(!dispatch("{\"action\":\"shockwave\"}"));
+    CHECK(dispatch("{\"action\":\"clear\"}") && b->clear_seq == 2);
+}
+
+static void deck_chaos(void)
+{
+    fresh(true);
+    CHECK(stream_set_remote(&s, true, 0));
+    CHECK(!dispatch("{\"action\":\"shockwave\",\"params\":{\"strength\":1e500}}"));
+    CHECK(!dispatch("{\"action\":\"npc_ragdoll_wave\",\"params\":{\"radius\":\"wide\"}}"));
+    CHECK(dispatch("{\"action\":\"shockwave\",\"durationMs\":5000,\"params\":{\"strength\":999,\"radius\":75}}"));
+    StreamIpcBlock *b = &f.ipc;
+    CHECK(b->requests[SP_SHOCKWAVE].value == ((30u << 16) | 300u) && !b->requests[SP_SHOCKWAVE].duration_ms);
+    CHECK(dispatch("{\"action\":\"npc_ragdoll_wave\",\"params\":{\"radius\":-50}}"));
+    CHECK(b->requests[SP_NPC_RAGDOLL_WAVE].value == (10u << 16));
+    CHECK(dispatch("{\"action\":\"vehicle_spinout\",\"params\":{\"strength\":0.01}}"));
+    CHECK(b->requests[SP_VEHICLE_SPINOUT].value == 25);
+    CHECK(dispatch("{\"action\":\"vehicle_spinout\",\"phase\":\"end\"}"));
+    CHECK(b->requests[SP_VEHICLE_SPINOUT].seq == 1);
+    CHECK(!stream_active_count(&s, b, 5000));
+    CHECK(dispatch("{\"action\":\"moon_gravity\",\"durationMs\":120000}"));
+    CHECK(b->requests[SP_MOON_GRAVITY].duration_ms == 60000 && !stream_active_count(&s, b, 5000));
+    b->powers[SP_MOON_GRAVITY].ack = 1;
+    CHECK(dispatch("{\"action\":\"moon_gravity\",\"phase\":\"end\"}"));
+    CHECK(!b->requests[SP_MOON_GRAVITY].duration_ms);
+    b->powers[SP_SHOCKWAVE].ack = 1;
+    CHECK(!ps5_stream_world_power(&w, SP_SHOCKWAVE, 0, UINT32_MAX));
+    CHECK(!ps5_stream_world_power(&w, SP_SHOCKWAVE, 1, (15u << 16) | 40u));
+    CHECK(dispatch("{\"action\":\"shockwave\"}"));
+    CHECK(b->requests[SP_SHOCKWAVE].value == ((26u << 16) | 100u));
+
+    CHECK(!dispatch("{\"action\":\"vehicle_catapult\"}")); // on foot
+    CHECK(!dispatch("{\"action\":\"traffic_turbo\",\"params\":{\"speed\":1e800}}"));
+    CHECK(!dispatch("{\"action\":\"traffic_turbo\",\"params\":{\"speed\":\"fast\"}}"));
+    b->player_on_foot = 0;
+    CHECK(dispatch("{\"action\":\"vehicle_catapult\",\"params\":{\"height\":1000}}"));
+    ChaosSlot *car = &CHAOS_SLOT(b, SP_VEHICLE_CATAPULT);
+    CHECK(car->seq == 1 && !car->duration_ms && car->value == CATAPULT_MAX);
+    CHECK(dispatch("{\"action\":\"vehicle_catapult\",\"phase\":\"end\"}") && car->seq == 1);
+    CHECK(dispatch("{\"action\":\"traffic_turbo\",\"durationMs\":10000001,\"params\":{\"speed\":1}}"));
+    ChaosSlot *turbo = &CHAOS_SLOT(b, SP_TRAFFIC_TURBO);
+    CHECK(turbo->duration_ms == 60000 && turbo->value == TURBO_MIN);
+    CHECK(!dispatch("{\"action\":\"traffic_turbo\"}"));
+    turbo->ack = turbo->seq;
+    CHECK(dispatch("{\"action\":\"traffic_turbo\",\"params\":{\"speed\":200}}"));
+    CHECK(turbo->duration_ms == 12000 && turbo->value == TURBO_MAX);
+    CHECK(dispatch("{\"action\":\"crowd_frenzy\",\"durationMs\":9999999999999999999999999999999999}"));
+    CHECK(CHAOS_SLOT(b, SP_CROWD_FRENZY).duration_ms == 60000);
+    CHECK(dispatch("{\"action\":\"storm_burst\",\"durationMs\":1e100}"));
+    CHECK(CHAOS_SLOT(b, SP_STORM_BURST).duration_ms == 60000);
+    CHECK(!stream_active_count(&s, b, 5000)); // queued only
+    CHECK(dispatch("{\"action\":\"clear_all\"}"));
+    turbo->ack = turbo->seq;
+    CHECK(!dispatch("{\"action\":\"traffic_turbo\"}"));
+
+    // Clearing a storm must not turn the preceding timed weather into a
+    // new indefinite pin on the next frame.
+    fresh(true);
+    CHECK(stream_set_remote(&s, true, 0));
+    CHECK(ps5_stream_world_set_weather_hash(&w, SUNNY, 5000));
+    script_tick();
+    CHECK(dispatch("{\"action\":\"hurricane\"}"));
+    script_tick();
+    tick(5100);
+    CHECK(s.phase == FX_RUNNING);
+    CHECK(dispatch("{\"action\":\"clear_all\"}"));
+    CHECK(!w.pinned_weather && f.ipc.cmd_seq == f.ipc.cmd_ack && !s.active);
+}
+
 static void beta_catalog(void)
 {
     fresh(true);
@@ -1405,7 +1668,7 @@ static void beta_catalog(void)
     CHECK(len > 4096 && len == strlen(catalog) && !strcmp(catalog + len - 3, "]}\n"));
     int count = 0;
     for (char *q = catalog; (q = strstr(q, "\"id\":")); q += 5) ++count;
-    CHECK(count == 30 + SP_COUNT + CREATOR_REMOTE_COUNT && count <= 128 && len <= 32256);
+    CHECK(count == 42 + SP_COUNT + CREATOR_REMOTE_COUNT && count <= 128 && len <= 32256);
     printf("extended catalog: %d actions, %zu bytes\n", count, len);
     for (StreamPower id = 0; id < SP_COUNT; ++id) {
         const StreamPowerSpec *p = &stream_power_specs[id];
@@ -1417,10 +1680,14 @@ static void beta_catalog(void)
             CHECK(!ps5_stream_world_power(&w, id, p->duration_ms, 0));
             continue;
         }
+        if (id == SP_VEHICLE_CATAPULT) f.ipc.player_on_foot = 0;
         snprintf(body, sizeof(body), "{\"action\":\"%s\"}", p->id);
         CHECK(dispatch(body));
         CHECK(!dispatch(body)); // can't overwrite an unconsumed slot
-        CHECK(f.ipc.requests[id].seq == 1 && f.ipc.requests[id].duration_ms == p->duration_ms);
+        if (id >= SP_VEHICLE_CATAPULT) {
+            ChaosSlot *q = &CHAOS_SLOT(&f.ipc, id);
+            CHECK(q->seq == 1 && q->duration_ms == p->duration_ms);
+        } else CHECK(f.ipc.requests[id].seq == 1 && f.ipc.requests[id].duration_ms == p->duration_ms);
     }
     CHECK(stream_trigger_catalog_json(&s, true, catalog, len) == 0);
     CHECK(stream_trigger_catalog_json(&s, false, catalog, sizeof(catalog)) > 0 &&
@@ -1626,6 +1893,8 @@ int main(void)
     overlay_requests();
     creator_actions_and_trigger();
     beta_catalog();
+    deck_chaos();
+    deck_timers();
     sandbox_scenes();
     sandbox_requests();
     printf("test_ps5_stream_world: PASS (%u checks)\n", checks);

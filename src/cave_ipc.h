@@ -15,7 +15,7 @@
 // only its own GOT_scePadReadState hook cleanly in ANY launch order!
 
 #define CAVE_HDR_VERSION         UINT32_C(1)
-#define PHONE_CAVE_VERSION       UINT32_C(2)
+#define PHONE_CAVE_VERSION       UINT32_C(3)
 
 // Tier 2 is eight 16 KiB pages. Only the four code pages are executable.
 // Version 1 placed PhoneShared at +0x3000 and cannot be reused as version 2.
@@ -250,7 +250,7 @@ typedef struct {
     CaveUiPoly polys[CAVE_UI_MAX_POLYS];
     CaveUiSlot slots[CAVE_UI_MAX_SLOTS];
 
-    // Keep stable HUD offsets across live reloads. Older movies can still own
+    // Keep the Beta 0.15 offsets on reload. Older movies can still own
     // list nodes in the retired scratch space on either side of hud_vals.
     uint8_t _retired_before_hud[0x120];
     CaveUiVal hud_vals[HUD_VALUES];
@@ -267,7 +267,7 @@ typedef struct {
 } CaveUiBlock;
 
 _Static_assert(__builtin_offsetof(CaveUiBlock, hud_vals) == 10504, "HUD values must stay at their original addresses");
-_Static_assert(__builtin_offsetof(CaveUiBlock, hud_last_frame) == 12860, "Keep stable HUD frame offset across reloads");
+_Static_assert(__builtin_offsetof(CaveUiBlock, hud_last_frame) == 12860, "Keep the Beta 0.15 HUD frame offset");
 _Static_assert(__builtin_offsetof(CaveUiBlock, hud_banner_val) == 12864, "Keep the aligned HUD banner value in place");
 #define TAG_HTML_PREFIX "<p align=\"center\"><font face=\"$font30\" size=\"58\" color=\"#FFFFFF\">"
 #define TAG_HTML_SUFFIX "</font></p>"
@@ -308,6 +308,54 @@ typedef struct {
     float vel[3];
 } PhoneCmdBlock;
 
+// Independent flight mailbox. Flight flags never share the RPC flag word.
+#define CAVE_APPLY_NPCS     UINT32_C(1u << 3)
+#define CAVE_AIRPORT_FLYOVER UINT32_C(0x10)
+#define CAVE_QUIET_PASSENGERS UINT32_C(0x20)
+#define CAVE_CHECK_LANDING    UINT32_C(0x40)
+#define CAVE_TAKEOFF_REACTION UINT32_C(0x80) // modifier for CAVE_QUIET_PASSENGERS
+
+// Reserved high bit in pad_block_mask: neutralize left stick (lx/ly -> 128) for GTA VI
+// while actively flying so GTA's native mid-air car flip/roll torque does not fight steering.
+#define FLIGHT_PAD_MASK_LSTICK UINT32_C(0x80000000)
+
+enum {
+    FLIGHT_MAX_NPC_CMDS = 8
+};
+
+typedef struct {
+    uint64_t ptr;
+    uint32_t handle;
+    uint32_t _pad;
+    float vx, vy, vz;
+    float _pad2;
+} CaveNpcVelCmd;
+
+typedef struct {
+    uint32_t flags;
+    uint32_t veh_handle;
+    uint64_t veh_ptr;
+    float xform[12];                    // right(4), forward(4), up(4)
+    float z_nudge;
+    float vel[3];
+    uint32_t npc_count;
+    uint32_t _pad;
+    CaveNpcVelCmd npcs[FLIGHT_MAX_NPC_CMDS];
+} CaveCmdBlock;
+
+typedef struct {
+    volatile uint32_t pad_block_mask;
+    volatile uint32_t cmd_seq, applied_seq;
+    uint32_t verified_effects;
+    uint64_t sampled_us;
+    CaveCmdBlock cmd;
+    // Script thread feedback. Pad samples supply the transform and position.
+    uint32_t flyover_calls, last_passenger_context, wheel_contact;
+    float clearance_m;
+    float veh_xform[12], veh_pos[3];
+    uint32_t applied_moves;
+} FlightShared;
+
 // Lives in RW memory (either verified EOF BSS slack or our private mmap allocation).
 typedef struct {
     // Common 48-byte header matching CaveCommonHdr layout
@@ -336,7 +384,7 @@ typedef struct {
     float c_32;
     float c_inv32;
     float c_zero;
-    float _c_pad;
+    float c_9;
 
     // --- Daemon -> Cave controls ---
     volatile uint32_t pad_block_mask;
@@ -360,7 +408,7 @@ typedef struct {
     uint64_t veh_ptr;
     uint64_t ped_ptr;
     uint32_t ped_handle;
-    uint32_t _snap_pad;
+    int32_t last_rumble_result;
     uint64_t hook_calls;
     uint64_t now_us;
     CavePadSample pad;
@@ -370,7 +418,42 @@ typedef struct {
     int32_t primary_pad_handle;
     uint64_t last_tick_us;
     PhoneVmaCache vma;
+
+    // Optional DualSense vibration stop path (resolved from libScePad.sprx).
+    uint64_t fn_pad_set_vibration;
+    volatile uint32_t rumble_stop_ticks;
+    uint32_t rumble_stop_calls;
+    FlightShared flight;
+    float despawn_fwd[2];
 } PhoneShared;
+
+typedef struct {
+    uint8_t large_motor;
+    uint8_t small_motor;
+} CavePadVibrationParam;
+
+static inline void cave_arm_rumble_stop(PhoneShared *s, uint32_t ticks)
+{
+    if (!s || !ticks) return;
+    uint32_t cur = __atomic_load_n(&s->rumble_stop_ticks, __ATOMIC_ACQUIRE);
+    if (cur < ticks) __atomic_store_n(&s->rumble_stop_ticks, ticks, __ATOMIC_RELEASE);
+}
+
+static inline bool cave_service_rumble_stop(PhoneShared *s, int32_t handle)
+{
+    if (!s || handle < 0) return false;
+    uint32_t ticks = __atomic_load_n(&s->rumble_stop_ticks, __ATOMIC_ACQUIRE);
+    if (!ticks) return false;
+    __atomic_store_n(&s->rumble_stop_ticks, ticks - 1u, __ATOMIC_RELEASE);
+    if (!s->fn_pad_set_vibration) return false;
+    typedef int32_t (*PadSetVibFn)(int32_t, const CavePadVibrationParam *);
+    CavePadVibrationParam zero;
+    zero.large_motor = 0u;
+    zero.small_motor = 0u;
+    s->last_rumble_result = ((PadSetVibFn)(uintptr_t)s->fn_pad_set_vibration)(handle, &zero);
+    ++s->rumble_stop_calls;
+    return true;
+}
 
 _Static_assert(sizeof(PhoneShared) <= 0x400, "PhoneShared must fit in 1 KiB");
 _Static_assert(__builtin_offsetof(PhoneShared, orig_pad_read_state) ==
@@ -476,13 +559,15 @@ typedef enum {
     SP_BLACKOUT,
     SP_FIREWORKS,
     SP_RAINING_ANIMALS,
-    SP_SWAP_ANIMAL,
-    SP_POSSESS_NEAREST,
-    SP_RESTORE_PROTAGONIST,
+    // These three slots and the slot after TOP_SPEED_BOOST were unused
+    // by v8. Avatar changes and garage spawns only run on the daemon.
+    SP_SHOCKWAVE,
+    SP_NPC_RAGDOLL_WAVE,
+    SP_VEHICLE_SPINOUT,
     SP_VEHICLE_WRAP,
     SP_VEHICLE_STANCE,
     SP_TOP_SPEED_BOOST,
-    SP_SPAWN_GARAGE_CAR,
+    SP_MOON_GRAVITY,
     SP_NIGHT_VISION,
     SP_TOP_DOWN_CAM,
     SP_ORBIT_CAM,
@@ -496,8 +581,24 @@ typedef enum {
     SP_POLICE_IGNORE,
     SP_PED_GOD_MODE,
     SP_SYNC_CLOCK,
+    SP_MAILBOX_COUNT,
+    SP_SWAP_ANIMAL = SP_MAILBOX_COUNT,
+    SP_POSSESS_NEAREST,
+    SP_RESTORE_PROTAGONIST,
+    SP_SPAWN_GARAGE_CAR,
+    SP_VEHICLE_CATAPULT,
+    SP_TRAFFIC_TURBO,
+    SP_CROWD_FRENZY,
+    SP_STORM_BURST,
     SP_COUNT
 } StreamPower;
+
+static inline bool valid_chaos_value(StreamPower id, uint32_t value)
+{
+    uint32_t strength = value & 0xffffu, radius = value >> 16;
+    return (id == SP_NPC_RAGDOLL_WAVE ? !strength : strength >= 25u && strength <= 300u) &&
+           (id == SP_VEHICLE_SPINOUT ? !radius : radius >= 10u && radius <= 30u);
+}
 
 enum { STANCE_LOW, STANCE_HIGH, STANCE_STOCK, STANCE_COUNT };
 enum { WRAP_CHROME, WRAP_GOLD, WRAP_STOCK, WRAP_COUNT };
@@ -545,14 +646,75 @@ typedef struct {
     volatile uint32_t seq;
 } PowerRequest;
 
+// Four instantaneous v8 actions never own an entity or have a restore
+// phase. Their unused tails hold independent, sequence-last requests. A
+// pending replacement cannot change the speed or total of a running timer.
+typedef struct {
+    uint16_t duration_ms, value;
+    volatile uint32_t seq, ack;
+    uint16_t total_ms, active_value;
+    uint64_t deadline_us;
+} ChaosSlot;
+
+// Script-only state in the unused owner/restore words of the instantaneous
+// clock action. Its request, value, deadline and acknowledgement stay separate.
+typedef struct {
+    uint64_t table;
+    uint32_t count, current, next;
+    float blend;
+} StormWeather;
+
+// A void delete is only a submission. Keep the exact vehicle generation
+// while the script checks the pool and, for a last ride, for a late return.
+enum { DV_IDLE, DV_VERIFY, DV_EXIT, DV_RAW, DV_WATCH, DV_LATE, DV_RETURNED };
+typedef struct {
+    uint64_t ptr, until_us;
+    uint32_t handle, phase;
+} DespawnCheck;
+
+typedef struct {
+    uint64_t guid[2];
+    uint32_t driven_handle, late_us;
+} DespawnIdentity;
+
+// Parked model + world spot captured when deleting a driven spawn so
+// despawn_watch can catch a game-reconstructed protected twin in a new slot.
+typedef struct {
+    uint64_t model;
+    float pos[3];
+    uint32_t flags; // bit 0: original pool slot retired, bit 1: spot armed
+} DespawnSpot;
+
 typedef struct {
     volatile uint32_t ack;
     uint32_t value;
     uint64_t deadline_us;
-    uint64_t owner[2];
-    uint32_t saved;
-    uint32_t applied;
+    union {
+        struct {
+            uint64_t owner[2];
+            uint32_t saved;
+            uint32_t applied;
+        };
+        ChaosSlot chaos;
+        StormWeather storm;
+        DespawnCheck despawn;
+        DespawnIdentity ride;
+        DespawnSpot spot;
+    };
 } PowerState;
+
+#define CHAOS_SLOT(b, id) ((b)->powers[SP_SUICIDE + ((id) - SP_VEHICLE_CATAPULT)].chaos)
+#define STORM_WEATHER(b) ((b)->powers[SP_SYNC_CLOCK].storm)
+// One-shot vehicle actions never acquire an owner or restore phase.
+#define DESPAWN_CHECK(b) ((b)->powers[SP_EXPLODE_VEHICLE].despawn)
+#define DESPAWN_RIDE(b) ((b)->powers[SP_BURST_TYRES].ride)
+#define DESPAWN_SPOT(b) ((b)->powers[SP_CAR_TRICK].spot)
+_Static_assert(SP_REPAIR_VEHICLE == SP_SUICIDE + 1 && SP_CLEAN_VEHICLE == SP_SUICIDE + 2 &&
+               SP_FLIP_VEHICLE == SP_SUICIDE + 3 && SP_COUNT - SP_VEHICLE_CATAPULT == 4 &&
+               sizeof(ChaosSlot) == 24 && sizeof(DespawnSpot) == 24 && sizeof(PowerState) == 40 &&
+               __builtin_offsetof(PowerState, owner) == 16, "v8 one-shot storage");
+enum { CATAPULT_MIN = 10, CATAPULT_DEFAULT = 55, CATAPULT_MAX = 100,
+       TURBO_MIN = 15, TURBO_DEFAULT = 40, TURBO_MAX = 60, CHAOS_MAX_MS = 60000 };
 
 typedef struct {
     uint64_t request[2];
@@ -663,7 +825,9 @@ typedef struct {
     float c_light_intensity;
     float c_spawn_offset;
     float c_scan_r2;
-    uint32_t _c_pad;
+    // Script-owned timer totals occupy unused v8 alignment words. Keep
+    // them outside daemon write ranges (frames, toast and command args).
+    uint32_t weather_total_ms;
 
     // --- Daemon -> ScriptTickHook controls ---
     volatile uint32_t want_scan;
@@ -673,7 +837,7 @@ typedef struct {
     uint64_t cmd_arg0;
     uint64_t cmd_arg1;
     volatile uint32_t cmd_ok;
-    uint32_t _cmd_pad;
+    uint32_t sjump_total_ms;
 
     volatile uint32_t motion_seq;
     volatile uint32_t motion_ttl;
@@ -707,7 +871,7 @@ typedef struct {
     volatile uint32_t orig_alive;
     uint64_t dog_model_hash;
     uint32_t dog_model_idx;
-    uint32_t _dog_pad;
+    union { uint32_t _dog_pad, weather_hash; }; // v8 alignment word, script-owned underlying pin
     uint64_t orig_model_hash;
     uint64_t orig_guid[2];
     uint64_t dog_guid[2];
@@ -715,7 +879,7 @@ typedef struct {
     uint8_t dog_var_aux[32];
 
     uint32_t veh_count;
-    uint32_t _v_pad;
+    uint32_t rainbow_total_ms;
     StreamVehSnap vehs[STREAM_IPC_MAX_VEHS];
 
     // Scratch buffer for CPedFactory::CreatePed (keeps script thread stack small)
@@ -734,6 +898,7 @@ typedef struct {
     uint32_t sjump_instant;
     float sjump_vz;
     uint32_t guard_count;
+    uint32_t never_wanted_total_ms;
     uint64_t guard_guids[STREAM_IPC_MAX_GUARDS][2];
     uint32_t guard_blips[STREAM_IPC_MAX_GUARDS];
     char guard_donors[STREAM_IPC_MAX_GUARDS][TAG_LABEL_CAP];
@@ -745,7 +910,7 @@ typedef struct {
     uint8_t guard_suppress_tag;
     char pending_donor[TAG_LABEL_CAP];
 
-    // Timed and one-shot script powers state (all auto-expiring or one-shot, zero .rodata in cave)
+    // Leonida-ported powers state (all auto-expiring or one-shot, zero .rodata in cave)
     // Deadlines use script_us. Zero is off and UINT64_MAX stays on until cleared.
     volatile uint64_t never_wanted_deadline_us;
     volatile uint64_t no_ragdoll_deadline_us;
@@ -760,8 +925,8 @@ typedef struct {
     float power_f1;                      // reserved
     uint32_t paint_palette[16];          // RW copy of verified 01.002.001 paint hashes
 
-    PowerRequest requests[SP_COUNT];
-    PowerState powers[SP_COUNT];
+    PowerRequest requests[SP_MAILBOX_COUNT];
+    PowerState powers[SP_MAILBOX_COUNT];
     volatile uint32_t clear_seq, clear_ack;
     volatile uint32_t keep_flags;
     uint32_t weather_pinned;
@@ -789,9 +954,11 @@ typedef struct {
     uint32_t drop_airborne;
     float drop_home[3];                  // where a drop started: the soft landing puts the player back here
     float drop_top;                      // height the drop began falling from
+    uint32_t shake_stop_calls;           // script-owned v8 alignment gap
     uint64_t drop_started;               // script time when it began
     uint32_t wp_active;
     float wp_x, wp_y;
+    uint32_t wave_far_hits;              // cumulative NPC wave targets at least 4 m away
     uint64_t wp_target[2], wp_deadline_us;
     uint32_t wp_map_active;
     float wp_map_x, wp_map_y;
@@ -803,9 +970,12 @@ typedef struct {
     StreamNametagSlot tags[STREAM_IPC_MAX_TAGS];
     // Bring-up diagnostics: the last reason bits each guarded path recorded (see DBG_* below).
     uint32_t dbg[DBG_COUNT];
+    uint32_t no_ragdoll_total_ms;
 } StreamIpcBlock;
 
-_Static_assert(__builtin_offsetof(StreamIpcBlock, garage) == 6576 &&
+_Static_assert(SP_MAILBOX_COUNT == 49 && __builtin_offsetof(StreamIpcBlock, requests) == 3508 &&
+               __builtin_offsetof(StreamIpcBlock, powers) == 4296 &&
+               __builtin_offsetof(StreamIpcBlock, garage) == 6576 &&
                __builtin_offsetof(StreamIpcBlock, props) == 6720 && sizeof(StreamIpcBlock) == 10336,
                "Keep the stream IPC v8 mailbox layout");
 

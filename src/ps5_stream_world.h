@@ -9,9 +9,11 @@ typedef struct {
     uint64_t eboot_base;
     bool (*read_mem)(void *ctx, uint64_t va, void *dst, size_t len);
     bool (*write_mem)(void *ctx, uint64_t va, const void *src, size_t len);
+    bool (*read_snap_seq)(void *ctx, uint32_t *seq);
     bool (*read_ipc)(void *ctx, StreamIpcBlock *out);
     bool (*write_ipc_range)(void *ctx, size_t offset, const void *src, size_t len);
     bool (*lookup_model)(void *ctx, uint64_t model_hash, uint32_t *out_idx);
+    void (*retry_pause)(void *ctx);
 } Ps5StreamOps;
 
 enum { WATER_PATCH_MAX_QUADS = 25, WATER_PATCH_MAX_CELLS = 25 };
@@ -34,13 +36,21 @@ typedef struct {
     StreamWorld host;
     Ps5StreamOps ops;
     bool has_script_hook, active_in_gameplay, want_scan, snap_valid;
+    bool snap_contended, last_snap_valid;
+    uint32_t snap_miss_streak;
     uint64_t session_actor;
     StreamIpcBlock snap;
+    StreamIpcBlock last_snap;
 
     // Motions survive until release. Lights belong to a single frame.
     bool motions_dirty, lights_dirty;
     uint32_t motion_count, light_count;
     uint32_t paint_cursor, clear_seq, keep_flags;
+    // Independent of labels and GET_LAST_VEHICLE. A cleared spawn stays
+    // known so another end notification cannot delete an unrelated car.
+    bool spawn_known;
+    uint32_t spawn_handle;
+    uint64_t spawn_ptr;
     uint32_t pinned_weather; // last weather type this daemon asked the script hook to pin
     uint8_t staged_scene_fx;
     StreamMotionItem staged_motions[STREAM_IPC_MAX_MOTIONS];
@@ -65,6 +75,7 @@ bool ps5_stream_avatar(Ps5StreamWorld *w, StreamEffects *s, StreamPower id,
                        uint32_t ms, uint32_t animal, uint64_t now);
 bool ps5_stream_garage(Ps5StreamWorld *w, unsigned op, uint64_t ptr, uint32_t handle,
                        GarageCar car, uint32_t launch_seq);
+bool ps5_stream_read_snapshot(Ps5StreamWorld *w, StreamIpcBlock *out);
 bool ps5_stream_refresh(Ps5StreamWorld *w);
 bool ps5_stream_world_power(Ps5StreamWorld *w, StreamPower id, uint32_t duration_ms, uint32_t value);
 bool ps5_stream_world_clear_pending(Ps5StreamWorld *w);
@@ -81,6 +92,7 @@ bool ps5_stream_world_hud_overlay(Ps5StreamWorld *w, const char *text, int font_
                                   uint32_t pos, float duration_sec);
 bool ps5_stream_world_tag_vehicle(Ps5StreamWorld *w, uint64_t ptr, uint32_t handle, uint64_t model,
                                   const char *label);
+void ps5_stream_track_spawn(Ps5StreamWorld *w, uint64_t ptr, uint32_t handle);
 bool ps5_stream_world_despawn_vehicle(Ps5StreamWorld *w, uint64_t veh_ptr);
 bool ps5_stream_world_hud_toast(Ps5StreamWorld *w, const char *text, float duration_sec);
 bool ps5_stream_world_super_jump(Ps5StreamWorld *w, float height_m, uint32_t duration_ms, bool instant);

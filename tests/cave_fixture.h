@@ -60,7 +60,20 @@ static uint32_t max_wanted = 5, max_wanted_aux = 5, wanted_stars;
 static int32_t fast_incident = -1;
 static bool incident_is_active;
 static unsigned wanted_events, wanted_clears_a, wanted_clears_b, incident_clears, max_wanted_sets;
-static uint32_t last_cheat;
+static uint32_t last_cheat, car_handle = 2;
+static struct { uint32_t current, next; float blend; } sky_blend;
+static uint32_t sky_count;
+static uint64_t sky_table;
+#undef GTA6_RVA_WEATHER_CUR_IDX
+#undef GTA6_RVA_WEATHER_NEXT_IDX
+#undef GTA6_RVA_WEATHER_BLEND
+#undef GTA6_RVA_WEATHER_TABLE_COUNT
+#undef GTA6_RVA_WEATHER_TABLE_PTR
+#define GTA6_RVA_WEATHER_CUR_IDX ((uintptr_t)&sky_blend.current)
+#define GTA6_RVA_WEATHER_NEXT_IDX (GTA6_RVA_WEATHER_CUR_IDX + 4)
+#define GTA6_RVA_WEATHER_BLEND (GTA6_RVA_WEATHER_CUR_IDX + 8)
+#define GTA6_RVA_WEATHER_TABLE_COUNT ((uintptr_t)&sky_count)
+#define GTA6_RVA_WEATHER_TABLE_PTR ((uintptr_t)&sky_table)
 static float forward[3] = {1,0,0};
 static uint64_t in_vehicle = 2, ray_target, last_vehicle;
 static bool shooting, rendering, created, failed_create;
@@ -72,9 +85,9 @@ static uint64_t mock_map;
 static uint32_t health, visible, scale, blackout, drunk, cam, ammo, reload, belt, flag, velocity;
 static unsigned light_calls, fx, trick_calls, fixes, refill, density, knockout, flee, wash, tyres, upright, explode;
 static bool ready, live = true, swim;
-static uint64_t actor = 1;
+static uint64_t actor = 1, ambient_guid_hi;
 static bool airborne;
-static unsigned no_fall;
+static unsigned no_fall, tasks_cleared, ragdoll_enabled;
 static bool (*extra_native)(uint64_t, uint64_t *, uint32_t, uint64_t *);
 static _Alignas(16) uint8_t objects[PROP_LIMIT][256];
 typedef struct { uint64_t a, b; } PedVarRet;
@@ -100,17 +113,20 @@ static void read_pos(PhoneShared *s, const uint8_t *ent, float *p)
 {
     (void)s;
     memset(p, 0, 3 * sizeof(float));
-    // Only the player's height is modelled, for the space drop's height tracking.
+    // Local fixture positions for the ambient pedestrian and the drop.
+    if (ent == animals[0] || ent == animals[1]) memcpy(p, ent + 0x70, 3 * sizeof(float));
     if (ent == ped) memcpy(&p[2], ent + 0x78, sizeof(float));
 }
 static uint32_t handle_of(const uint8_t *ent)
 {
-    if (ent[GTA6_ENT_TYPE_OFF] == GTA6_HANDLE_TYPE_OBJECT) {
+    if (ent[GTA6_ENT_TYPE_OFF] == GTA6_HANDLE_TYPE_OBJECT ||
+        (ent[GTA6_ENT_TYPE_OFF] == GTA6_HANDLE_TYPE_VEHICLE && ent != car &&
+         *(const uint32_t *)(ent + GTA6_ENT_HANDLE_OFF))) {
         uint32_t h;
         memcpy(&h, ent + GTA6_ENT_HANDLE_OFF, sizeof(h));
         return h;
     }
-    return ent == car ? 2 : ent == ped ? 1 : 3;
+    return ent == car ? car_handle : ent == ped ? 1 : 3;
 }
 static void *resolve_guid(uint64_t base, const uint64_t *guid)
 {
@@ -118,7 +134,7 @@ static void *resolve_guid(uint64_t base, const uint64_t *guid)
     if (guid[0] == 1 || guid[0] == 9) return live ? ped : NULL;
     if (guid[0] == 2) return car;
     if (guid[0] >= 100 && guid[0] < 100 + PROP_LIMIT) return objects[guid[0] - 100];
-    if (guid[0] >= 3 && guid[0] <= 6) return animals[guid[0] - 3];
+    if (guid[0] >= 3 && guid[0] <= 6 && guid[1] == ambient_guid_hi) return animals[guid[0] - 3];
     return NULL;
 }
 static void get_guid(void *ent, uint64_t *guid, int flags)
@@ -126,7 +142,10 @@ static void get_guid(void *ent, uint64_t *guid, int flags)
     CHECK(flags == 0);
     if (ent == car) guid[0] = 2;
     for (int i = 0; i < PROP_LIMIT; ++i) if (ent == objects[i]) guid[0] = 100 + i;
-    for (int i = 0; i < 4; ++i) if (ent == animals[i]) guid[0] = i + 3;
+    for (int i = 0; i < 4; ++i) if (ent == animals[i]) {
+        guid[0] = i + 3;
+        guid[1] = ambient_guid_hi;
+    }
 }
 static void raw_delete(void *ent) { (void)ent; CHECK(false); }
 static void delete_temp_ped(PhoneShared *s, uint64_t *guid)
@@ -160,7 +179,11 @@ static void set_flag(void *ent, uint32_t id, int value)
     CHECK(ent == car && id == GTA6_ENT_FLAG_VEH_GOD);
     god = value;
 }
-static uint8_t *get_seats(uint32_t handle) { CHECK(handle == 2); return seats; }
+static uint8_t *get_seats(uint32_t handle)
+{
+    CHECK(handle == car_handle || ((handle >> 17) & 31u) == GTA6_HANDLE_TYPE_VEHICLE);
+    return seats;
+}
 
 static uint8_t *get_appearance(uint32_t handle) { CHECK(handle == 2); return appearance; }
 static uint8_t *get_ped_component(uint32_t handle) { CHECK(handle == 3); return animals[0]; }
@@ -219,7 +242,12 @@ static void native_call(uint64_t base, uint64_t rva, uint64_t *a, uint32_t n, ui
     case GTA6_NAT_CHANGE_PLAYER_PED:
         CHECK(n == 6 && !a[0] && (a[1] == 1 || a[1] == 3) && !a[2] && !a[3] && !a[4] && !a[5]);
         ret[0] = 1; ++changes; break;
-    case GTA6_NAT_CLEAR_PED_TASKS: CHECK(n == 4 && !a[2] && !a[3]); break;
+    case GTA6_NAT_CLEAR_PED_TASKS: CHECK(n == 4 && !a[2] && !a[3]); ++tasks_cleared; break;
+    case GTA6_NAT_SET_PED_CAN_RAGDOLL:
+        CHECK(n == 3 && (a[0] == 3 || a[0] == 4) && a[2] == 1);
+        CHECK(tasks_cleared > ragdoll_enabled);
+        ++ragdoll_enabled;
+        break;
     case GTA6_NAT_SET_ENT_COORDS:
         CHECK(n == 8 && a[0] == 1 && !a[4] && !a[5] && !a[6] && !a[7]); ++coords; break;
     case GTA6_NAT_REMOVE_VEH_ITEM: CHECK(n == 3 && a[0] == 2); removed = a[2]; break;
@@ -347,6 +375,13 @@ static uint32_t native_bool_model(uint64_t base, uint64_t rva, uint64_t hash)
 
 static void post(StreamPower id, unsigned ms, uint32_t value)
 {
+    if (id >= SP_VEHICLE_CATAPULT) {
+        ChaosSlot *q = &CHAOS_SLOT(&ipc, id);
+        q->duration_ms = ms;
+        q->value = value;
+        ++q->seq;
+        return;
+    }
     PowerRequest *r = &ipc.requests[id];
     r->duration_ms = ms;
     r->value = value;
@@ -354,6 +389,7 @@ static void post(StreamPower id, unsigned ms, uint32_t value)
 }
 static void tick(bool clear)
 {
+    (void)weather_set;
     float pos[3] = {0, 0, 0};
     ipc.script_us += 1000;
     ++ipc.script_ticks;
